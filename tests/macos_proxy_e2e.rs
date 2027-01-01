@@ -167,6 +167,9 @@ impl Echo {
                 }
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // On macOS it takes this over from the listener, and
+                        // a line that comes late would end the echo.
+                        stream.set_nonblocking(false).unwrap();
                         std::thread::spawn(move || echo_conn(stream));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

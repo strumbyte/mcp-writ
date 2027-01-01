@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::enforcement::CodeIdentity;
+#[cfg(any(windows, target_os = "macos"))]
+use crate::error::{SandboxStage, WardenError};
 use crate::verifier::hash;
 use crate::verifier::identity::LaunchIdentity;
 
@@ -15,13 +17,18 @@ use super::prepared::{ExecSpelling, PreparedLaunch};
 #[allow(clippy::result_large_err)]
 impl<'a> PreparedLaunch<'a> {
     /// Where the policy allows no child processes: a server that cannot start
-    /// without one only exits, so say why beforehand.
-    pub(super) fn warn_of_refused_children(&self, exe: &Path) {
-        if self.sandbox_skip_reason.is_some() || !self.warden.denies_child_processes() {
+    /// without one only exits, so say why beforehand. On macOS, say too what
+    /// the sandbox does not keep from being started.
+    pub(super) fn warn_of_limits(&self, exe: &Path) {
+        if self.sandbox_skip_reason.is_some() {
             return;
         }
-        if let Some(text) = self.warden.unconfirmed_child_ban() {
-            tracing::warn!("{text}");
+        #[cfg(target_os = "macos")]
+        if self.warden.policy().uses_isolation() {
+            tracing::warn!("{}", crate::warden::macos_sandbox::EXECUTE_NOT_SEPARATE);
+        }
+        if !self.warden.denies_child_processes() {
+            return;
         }
         if let Some(note) = crate::workload::needs_child_processes(&self.argv0, exe) {
             tracing::warn!("{note}");
@@ -288,12 +295,15 @@ impl<'a> PreparedLaunch<'a> {
         // pinning: an unpinned Homebrew interpreter needs the same grants.
         #[cfg(target_os = "macos")]
         {
-            self.spawn_opts
-                .exec_map_dirs
-                .extend(crate::warden::macos_sandbox::code_map_dirs(
-                    resolved_exe,
-                    argv,
-                ));
+            use crate::warden::macos_sandbox::{
+                LAUNCH_SHELL, code_map_dirs, launched_by_shell, server_code,
+            };
+            let code = code_map_dirs(resolved_exe, argv);
+            self.spawn_opts.server_code = server_code(resolved_exe, argv, &code);
+            if launched_by_shell(&exe, spawn_argv.first().map_or("", String::as_str)) {
+                self.spawn_opts.server_code.push(LAUNCH_SHELL.into());
+            }
+            self.spawn_opts.exec_map_dirs.extend(code);
             // The staged exe relocates `@executable_path`-relative rpaths
             // to the staging dir; the derived dirs restore the real install
             // prefix as dyld's fallback so a shared build (`libnode.dylib`)
@@ -343,5 +353,44 @@ impl<'a> PreparedLaunch<'a> {
             #[cfg(unix)]
             fd_exec: fd_exec_plan,
         })
+    }
+
+    /// Refuse before anything is started where macOS or PSEC could not start
+    /// one of the processes of the server, one that starts later too. For
+    /// Linux and AppContainer `refuse_split` has done so.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn refuse_workers(
+        &self,
+        argv: &[String],
+        exec: &ExecSpelling,
+        code_identity: &CodeIdentity,
+    ) -> Result<(), LaunchError> {
+        // The start of a single process checks the same.
+        if self.sandbox_skip_reason.is_some() || self.workers.is_empty() {
+            return Ok(());
+        }
+        let control = self.fail.workers.first().map_or("", |w| w.name.as_str());
+        let others = self.workers.iter().map(|w| (w.name.as_str(), &w.warden));
+        for (name, warden) in std::iter::once((control, &self.warden)).chain(others) {
+            let command = exec.argv.first().map_or("", String::as_str);
+            let refused = warden.start_refusal(Some(&exec.exe), command, &self.spawn_opts);
+            if let Some(refused) = refused {
+                let source = WardenError::sandbox_setup(
+                    SandboxStage::Policy,
+                    format!("worker '{name}': {refused}"),
+                );
+                let report = self.fail.fail(
+                    self.launch_plan(Some(&exec.exe)),
+                    Vec::new(),
+                    code_identity.clone(),
+                    format!("the tools cannot run in separate processes here: {source}"),
+                );
+                let argv = argv.to_vec();
+                return Err(self
+                    .fail
+                    .err(LaunchErrorKind::Spawn { argv, source }, report));
+            }
+        }
+        Ok(())
     }
 }

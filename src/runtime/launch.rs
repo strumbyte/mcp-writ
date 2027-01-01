@@ -259,7 +259,8 @@ impl Launched {
 /// `refuse_unenforceable_linux` (Linux only: refused selection or dead
 /// legacy policy) → `refuse_split` → `resolve_command` → `verify_and_bind` (verify →
 /// bind → reverify, minting the spawn pin) → `exec_spelling` (the
-/// fd/staged exec plan and the spawn's exe/argv) → `spawn` (env
+/// fd/staged exec plan and the spawn's exe/argv) → `refuse_workers`
+/// (Windows and macOS) → `spawn` (env
 /// contract, the pin's last path re-check, the Warden dispatch) →
 /// `into_session` (stdio acquisition, the Auditor relay, the running
 /// report, the session bracket).
@@ -316,9 +317,11 @@ pub async fn launch(
     launch.refuse_unenforceable_linux()?;
     launch.refuse_split()?;
     let (argv, resolved_exe) = launch.resolve_command()?;
-    launch.warn_of_refused_children(&resolved_exe);
+    launch.warn_of_limits(&resolved_exe);
     let code_identity = launch.verify_and_bind(&argv, &resolved_exe)?;
     let exec = launch.exec_spelling(&argv, &resolved_exe, &code_identity)?;
+    #[cfg(any(windows, target_os = "macos"))]
+    launch.refuse_workers(&argv, &exec, &code_identity)?;
     let stop_signals = match component {
         Emitter::Host => crate::stop_signal::StopSignals::register(),
         Emitter::Guest => Default::default(),

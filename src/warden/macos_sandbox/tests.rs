@@ -1,27 +1,67 @@
 use super::*;
 use crate::policy::default_policy;
 
-fn rule_grants_op_on_path(sbpl: &str, op: &str, path: &str) -> bool {
-    fn unescape_sbpl(escaped: &str) -> String {
-        let mut out = String::new();
-        let mut chars = escaped.chars();
-        while let Some(ch) = chars.next() {
-            if ch != '\\' {
-                out.push(ch);
-                continue;
-            }
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
+fn unescape_sbpl(escaped: &str) -> String {
+    let mut out = String::new();
+    let mut chars = escaped.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
         }
-        out
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
     }
+    out
+}
 
+/// Whether the `subpath` and `literal` selectors of one rule choose `path`.
+fn rule_selects_path(line: &str, path: &str) -> bool {
     let target = std::path::Path::new(path);
+    let mut positive = false;
+    let mut excluded = false;
+    for (start, _) in line.match_indices("(subpath \"") {
+        let escaped = &line[start + "(subpath \"".len()..];
+        let Some(end) = escaped.find("\")") else {
+            continue;
+        };
+        let selector = unescape_sbpl(&escaped[..end]);
+        if !target.starts_with(std::path::Path::new(&selector)) {
+            continue;
+        }
+        // `(require-not (subpath ...))` narrows only the rule containing
+        // it. Independent `(allow ...)` lines are separate grants, so
+        // their positive selectors are evaluated on their own line.
+        if line[..start].trim_end().ends_with("(require-not") {
+            excluded = true;
+        } else {
+            positive = true;
+        }
+    }
+    for (start, _) in line.match_indices("(literal \"") {
+        let escaped = &line[start + "(literal \"".len()..];
+        let Some(end) = escaped.find("\")") else {
+            continue;
+        };
+        let selector = unescape_sbpl(&escaped[..end]);
+        if target != std::path::Path::new(&selector) {
+            continue;
+        }
+        if line[..start].trim_end().ends_with("(require-not") {
+            excluded = true;
+        } else {
+            positive = true;
+        }
+    }
+    positive && !excluded
+}
+
+fn rule_grants_op_on_path(sbpl: &str, op: &str, path: &str) -> bool {
     sbpl.lines().any(|line| {
         let Some(rest) = line.strip_prefix("(allow ") else {
             return false;
@@ -34,45 +74,7 @@ fn rule_grants_op_on_path(sbpl: &str, op: &str, path: &str) -> bool {
                 candidate == op
             }
         });
-        if !op_matches {
-            return false;
-        }
-        let mut positive = false;
-        let mut excluded = false;
-        for (start, _) in line.match_indices("(subpath \"") {
-            let escaped = &line[start + "(subpath \"".len()..];
-            let Some(end) = escaped.find("\")") else {
-                continue;
-            };
-            let selector = unescape_sbpl(&escaped[..end]);
-            if !target.starts_with(std::path::Path::new(&selector)) {
-                continue;
-            }
-            // `(require-not (subpath ...))` narrows only the rule containing
-            // it. Independent `(allow ...)` lines are separate grants, so
-            // their positive selectors are evaluated on their own line.
-            if line[..start].trim_end().ends_with("(require-not") {
-                excluded = true;
-            } else {
-                positive = true;
-            }
-        }
-        for (start, _) in line.match_indices("(literal \"") {
-            let escaped = &line[start + "(literal \"".len()..];
-            let Some(end) = escaped.find("\")") else {
-                continue;
-            };
-            let selector = unescape_sbpl(&escaped[..end]);
-            if target != std::path::Path::new(&selector) {
-                continue;
-            }
-            if line[..start].trim_end().ends_with("(require-not") {
-                excluded = true;
-            } else {
-                positive = true;
-            }
-        }
-        positive && !excluded
+        op_matches && rule_selects_path(line, path)
     })
 }
 
@@ -285,8 +287,6 @@ fn test_sbpl_contains_essential_operations() {
     assert!(sbpl.contains("(allow process-fork)"));
     assert!(sbpl.contains("(allow process-exec)"));
     assert!(sbpl.contains("(allow signal (target self))"));
-    assert!(sbpl.contains("(allow sysctl-read)"));
-    assert!(sbpl.contains("(allow process-info* (target same-sandbox))"));
 }
 
 #[test]
@@ -354,6 +354,7 @@ fn test_sbpl_read_only_paths() {
     assert!(sbpl.contains("(allow file-read* (subpath \"/usr/local/share\"))"));
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn test_sbpl_read_write_paths() {
     let mut policy = default_policy();
@@ -365,6 +366,7 @@ fn test_sbpl_read_write_paths() {
     assert!(sbpl.contains("(allow file-read* file-write* (subpath \"/private/var/data\"))"));
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn test_grant_overlapping_denied_path_rejected() {
     // `/etc` canonicalizes to `/private/etc` on macOS, so a spelled
@@ -463,6 +465,7 @@ fn test_exact_file_grant_uses_terminal_wildcard_deny_coverage() {
     );
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn test_sbpl_canonicalizes_symlinked_grant_prefix() {
     // A policy path under /tmp (a symlink to /private/tmp) must emit
@@ -506,6 +509,7 @@ fn approved_sbpl_uses_the_reviewed_target_and_rejects_a_link_swap() {
     assert!(err.to_string().contains("changed after approval"), "{err}");
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn approved_sbpl_keeps_missing_tails_system_aliases_and_inner_globs() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -551,6 +555,28 @@ fn child_processes_are_allowed_only_by_declaration() {
     }
 }
 
+/// `(deny default)` alone leaves the information about other processes open,
+/// and a clone of a folder asks for the folder alone.
+#[test]
+fn no_version_sees_other_processes_or_clones_folders() {
+    for policy in [default_policy(), worker(&[], &[], &[])] {
+        let sbpl = generate_sbpl(&policy).unwrap();
+        for rule in [
+            "(deny process-info*)\n",
+            "(allow process-info* (target same-sandbox))",
+            "(allow sysctl-read (require-not (sysctl-name-prefix \"kern.procargs\")))",
+            "(deny file-clone (vnode-type DIRECTORY))",
+        ] {
+            assert!(sbpl.contains(rule), "{rule}\n{sbpl}");
+        }
+        assert!(!sbpl.contains("(allow sysctl-read)"));
+        let at = |rule: &str| sbpl.find(rule).unwrap();
+        assert!(at("(deny process-info*)") < at("(allow process-info*"));
+        assert!(sbpl.rfind("(allow file").unwrap() < at("(deny file-clone"));
+    }
+}
+
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn a_worker_may_be_denied_a_part_of_what_it_is_allowed() {
     let dir = tempfile::tempdir().unwrap();
@@ -570,6 +596,404 @@ fn a_worker_may_be_denied_a_part_of_what_it_is_allowed() {
     // Nothing may be allowed again after the denies.
     let after = &sbpl[deny..];
     assert!(!after.contains("(allow file"), "{after}");
+}
+
+/// The filters [`allowed`] can judge: selectors of which one is enough, or
+/// one selector with exclusions. Anything else would be a guess.
+fn is_judged(filters: &str) -> bool {
+    // Every second piece is a quoted path.
+    let shape: String = filters.split('"').step_by(2).collect();
+    let shape = shape
+        .replace("(subpath )", "P")
+        .replace("(literal )", "P")
+        .replace("(regex )", "R")
+        .replace("(require-not P)", "N")
+        .replace(' ', "");
+    let narrowed = shape
+        .strip_prefix("(require-allP")
+        .and_then(|rest| rest.strip_suffix(')'));
+    match narrowed {
+        Some(exclusions) => exclusions.chars().all(|c| c == 'N'),
+        None => shape.chars().all(|c| matches!(c, 'P' | 'R')),
+    }
+}
+
+/// What the last rule for `op` on `path` says.
+fn allowed(sbpl: &str, op: &str, path: &str) -> bool {
+    let mut out = false;
+    for line in sbpl.lines() {
+        let Some((verdict, rest)) = line.trim_start_matches('(').split_once(' ') else {
+            continue;
+        };
+        let ops = rest.split(['(', ')']).next().unwrap();
+        let named = ops.split(' ').any(|name| match name.strip_suffix('*') {
+            Some(start) if !start.is_empty() => op.starts_with(start),
+            _ => name == op,
+        });
+        if !named {
+            continue;
+        }
+        let filters = rest[ops.len()..].strip_suffix(')').unwrap();
+        assert!(
+            is_judged(filters),
+            "a filter this test cannot judge: {line}"
+        );
+        let by_regex = filters.split("(regex \"").skip(1).any(|rest| {
+            let pattern = unescape_sbpl(rest.split('"').next().unwrap());
+            regex_lite::Regex::new(&pattern).unwrap().is_match(path)
+        });
+        if filters.is_empty() || by_regex || rule_selects_path(line, path) {
+            out = verdict == "allow";
+        }
+    }
+    out
+}
+
+#[test]
+fn an_excluded_path_is_not_allowed() {
+    let rule = |filter: &str| format!("(allow file-read* {filter})\n");
+    let read = |text: &str, path: &str| allowed(text, "file-read-data", path);
+    let narrowed = rule(
+        "(require-all (subpath \"/p\") (require-not (subpath \"/p/b\")) (require-not (literal \"/p/c\")))",
+    );
+    for (path, expected) in [
+        ("/p/a", true),
+        ("/p/b/x", false),
+        ("/p/c", false),
+        ("/q", false),
+    ] {
+        assert_eq!(read(&narrowed, path), expected, "{path}");
+    }
+    // An exclusion takes nothing from another rule.
+    let both = rule("(subpath \"/p/b\")") + &narrowed;
+    assert!(read(&both, "/p/b/x"));
+    let denied = rule("(subpath \"/p\")") + "(deny file-read* (regex \"^/p/[bB](/.*)?$\"))\n";
+    assert!(read(&denied, "/p/a") && !read(&denied, "/p/B/x"));
+}
+
+#[test]
+fn a_filter_that_cannot_be_judged_is_not_guessed() {
+    for filter in [
+        "(require-any (subpath \"/p\") (subpath \"/q\"))",
+        "(require-all (subpath \"/p\") (literal \"/p/a\"))",
+        "(require-all (subpath \"/p\") (vnode-type DIRECTORY))",
+        "(require-not (subpath \"/p\"))",
+        "(require-all (subpath \"/p\") (require-not (require-any (subpath \"/p/a\"))))",
+    ] {
+        assert!(!is_judged(filter), "{filter}");
+    }
+}
+
+/// The processes of a server whose code and data lie in one folder, on macOS.
+fn processes_in(root: &Path, tools: &str) -> Vec<Policy> {
+    use crate::policy::isolation::launch::processes;
+    let root = root.display().to_string();
+    let text = format!(
+        "policy version=4\nserver \"s\" {{\nworkers \"split\" control=\"a\"\n{}\n}}\n",
+        tools.replace("DIR", &root)
+    );
+    let file = Path::new(&root).join("policy.kdl");
+    std::fs::write(&file, text).unwrap();
+    let target = crate::execution::ExecutionTarget {
+        host_os: TargetOs::MacOs,
+        substrate_os: TargetOs::MacOs,
+        workload_os: TargetOs::MacOs,
+        ..crate::execution::ExecutionTarget::native()
+    };
+    let mut policy =
+        crate::policy::kdl_loader::load_kdl_policy_for_target(&file, "default", &target).unwrap();
+    policy.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&policy).unwrap();
+    let processes = processes(&policy, &target).unwrap();
+    processes
+        .into_iter()
+        .map(|process| process.policy)
+        .collect()
+}
+
+fn project() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["dist", "a", "b/both", "b/tools"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::write(root.join("dist/index.js"), "").unwrap();
+    (dir, root)
+}
+
+#[test]
+fn the_folder_of_the_code_does_not_open_the_places_of_other_tools() {
+    let (_dir, root) = project();
+    let processes = processes_in(
+        &root,
+        r#"tool "a" { filesystem { allow "DIR/a" argument=#false; allow "DIR/b/both" argument=#false } }
+           tool "b" { filesystem { allow "DIR/b" mode="write" argument=#false } }"#,
+    );
+    let place = |name: &str| root.join(name).display().to_string();
+    let maps = [root.clone()];
+    let server = [root.join("dist/index.js"), root.clone()];
+    let profile = |policy: &Policy| {
+        let tmpdir = "/private/tmp/mcp-writ-unused";
+        let egress = EgressProfile::Native;
+        sbpl_profile_for_spawn(policy, tmpdir, egress, &maps, &server, None).unwrap()
+    };
+    let (a, grants) = profile(&processes[0]);
+    for (path, expected) in [
+        ("dist/index.js", true),
+        ("a/x", true),
+        ("b/both/x", true),
+        ("b/x", false),
+        ("b", false),
+        ("c", true),
+    ] {
+        assert_eq!(
+            allowed(&a, "file-read-data", &place(path)),
+            expected,
+            "{path}\n{a}"
+        );
+    }
+    assert!(!allowed(&a, "process-exec", &place("b/x")), "{a}");
+    assert!(!allowed(&a, "file-map-executable", &place("b/x")), "{a}");
+    assert!(!allowed(&a, "file-write-data", &place("b/both/x")), "{a}");
+    let named = grants.iter().find(|grant| {
+        matches!(&grant.subject, GrantSubject::Rule { kind: "fs_other_worker", name }
+            if *name == place("b"))
+    });
+    assert!(named.unwrap().reason.is_some());
+
+    let (b, _) = profile(&processes[1]);
+    assert!(allowed(&b, "file-write-data", &place("b/x")), "{b}");
+    assert!(allowed(&b, "file-read-data", &place("b/both/x")), "{b}");
+    assert!(!allowed(&b, "file-read-data", &place("a/x")), "{b}");
+}
+
+/// A file of another tool can be read by any name that stays open.
+#[test]
+fn a_second_name_of_a_closed_file_stops_the_launch() {
+    let (_dir, root) = project();
+    let outside = tempfile::tempdir().unwrap();
+    let processes = processes_in(
+        &root,
+        r#"tool "a" { filesystem { allow "DIR/a" argument=#false; allow "DIR/b/both" argument=#false } }
+           tool "b" { filesystem { allow "DIR/b" argument=#false } }"#,
+    );
+    let secret = root.join("b/secret");
+    std::fs::write(&secret, "x").unwrap();
+    let maps = [root.clone()];
+    let code = [root.join("dist/index.js"), root.clone()];
+    let profile = |policy: &Policy| {
+        let tmpdir = "/private/tmp/mcp-writ-unused";
+        let egress = EgressProfile::Native;
+        sbpl_profile_for_spawn(policy, tmpdir, egress, &maps, &code, None).map(drop)
+    };
+    for (alias, open) in [
+        // In the folder of the code, and in what the tool itself is allowed.
+        (root.join("alias"), true),
+        (root.join("a/alias"), true),
+        (root.join("b/both/alias"), true),
+        // Closed under both names, or in no range of the process.
+        (root.join("b/alias"), false),
+        (outside.path().join("alias"), false),
+    ] {
+        std::fs::hard_link(&secret, &alias).unwrap();
+        let result = profile(&processes[0]);
+        let other = profile(&processes[1]);
+        std::fs::remove_file(&alias).unwrap();
+        // What lies in 'a' is closed to the other tool, which reads `secret`.
+        assert_eq!(other.is_err(), alias.starts_with(root.join("a")));
+        match result {
+            Ok(()) => assert!(!open, "{} stays readable", alias.display()),
+            Err(e) => {
+                let e = e.to_string();
+                assert!(open, "{}: {e}", alias.display());
+                assert!(e.contains("a hard link that this process reaches"), "{e}");
+                assert!(e.contains(&alias.display().to_string()), "{e}");
+            }
+        }
+    }
+    // Both names in a place that both tools share.
+    std::fs::write(root.join("b/both/x"), "x").unwrap();
+    std::fs::hard_link(root.join("b/both/x"), root.join("b/both/y")).unwrap();
+    profile(&processes[0]).unwrap();
+}
+
+#[test]
+fn a_private_temporary_folder_and_shared_code_stay_usable_in_a_closed_place() {
+    let (_dir, root) = project();
+    let processes = processes_in(
+        &root,
+        r#"runtime { filesystem { allow "DIR/b/tools" mode="exec" } }
+           tool "a" { filesystem { allow "DIR/a" argument=#false } }
+           tool "b" { filesystem { allow "DIR/b" argument=#false } }"#,
+    );
+    let place = |name: &str| root.join(name).display().to_string();
+    let (a, _) = sbpl_profile_for_spawn(
+        &processes[0],
+        &place("b/tmp"),
+        EgressProfile::Native,
+        std::slice::from_ref(&root),
+        &[root.join("b/tools/run"), root.join("b/tools")],
+        None,
+    )
+    .unwrap();
+    assert!(!allowed(&a, "file-read-data", &place("b/x")), "{a}");
+    assert!(allowed(&a, "file-write-data", &place("b/tmp/x")), "{a}");
+    for op in ["file-read-data", "file-map-executable", "process-exec"] {
+        assert!(allowed(&a, op, &place("b/tools/run")), "{op}\n{a}");
+    }
+}
+
+#[test]
+fn a_tool_that_alone_has_the_code_of_the_server_stops_the_launch() {
+    let (_dir, root) = project();
+    let tools = r#"tool "a" { filesystem { allow "DIR/a" argument=#false } }
+        tool "b" { filesystem { allow "DIR/**" argument=#false } }"#;
+    let code = [root.join("dist/index.js"), root.clone()];
+    let processes = processes_in(&root, tools);
+    let err = places_of_others(&processes[0], &[], &code).unwrap_err();
+    assert!(err.to_string().contains("mode=\"exec\""), "{err}");
+    places_of_others(&processes[1], &[], &code).unwrap();
+}
+
+/// With the folders a launch derives: the project around `dist` is not needed,
+/// and stays closed where it belongs to another tool.
+#[test]
+fn shared_code_is_enough_in_a_project_of_another_tool() {
+    let (_dir, root) = project();
+    std::fs::create_dir_all(root.join("app/dist")).unwrap();
+    std::fs::write(root.join("app/dist/index.js"), "").unwrap();
+    let exe = root.join("venv/bin/python3");
+    write_fake_macho(&exe, &[], &[]);
+    let tools = r#"tool "a" { filesystem { allow "DIR/a" argument=#false } }
+        tool "b" { filesystem { allow "DIR/**" argument=#false } }"#;
+    let place = |name: &str| root.join(name).display().to_string();
+    // The project is all that the other tool has, or a part of it.
+    for (project, dist) in [(root.clone(), "dist"), (root.join("app"), "app/dist")] {
+        let script = place(&format!("{dist}/index.js"));
+        let argv = [place("venv/bin/python3"), script.clone()];
+        let maps = code_map_dirs(&exe, &argv);
+        assert!(maps.contains(&project), "{maps:?}");
+        let code = server_code(&exe, &argv, &maps);
+        places_of_others(&processes_in(&root, tools)[0], &[], &code).unwrap_err();
+
+        let runtime = format!(
+            r#"runtime {{ filesystem {{ allow "DIR/{dist}" mode="exec"; allow "DIR/venv" mode="exec" }} }}"#
+        );
+        let processes = processes_in(&root, &format!("{runtime}\n{tools}"));
+        for (policy, others) in processes.iter().zip([false, true]) {
+            let tmpdir = "/private/tmp/mcp-writ-unused";
+            let egress = EgressProfile::Native;
+            let (text, _) =
+                sbpl_profile_for_spawn(policy, tmpdir, egress, &maps, &code, None).unwrap();
+            for (path, expected) in [
+                (script.clone(), true),
+                (place("venv/bin/python3"), true),
+                (place("a/x"), true),
+                (place("b/x"), others),
+                (place("app/x"), others),
+            ] {
+                let read = allowed(&text, "file-read-data", &path);
+                assert_eq!(read, expected, "{path}\n{text}");
+            }
+            assert!(allowed(&text, "file-map-executable", &script), "{text}");
+        }
+    }
+}
+
+/// A process that may read the project itself keeps loading code from it.
+#[test]
+fn a_tool_with_the_project_keeps_its_code() {
+    let (_dir, root) = project();
+    let exe = root.join("venv/bin/python3");
+    write_fake_macho(&exe, &[], &[]);
+    let script = root.join("app/dist/index.js");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "").unwrap();
+    let argv = [&exe, &script].map(|path| path.display().to_string());
+    let maps = code_map_dirs(&exe, &argv);
+    let code = server_code(&exe, &argv, &maps);
+    let processes = processes_in(
+        &root,
+        r#"runtime { filesystem { allow "DIR/venv" mode="exec" } }
+           tool "a" { filesystem { allow "DIR/app" argument=#false } }
+           tool "b" { filesystem { allow "DIR/**" argument=#false } }"#,
+    );
+    let tmpdir = "/private/tmp/mcp-writ-unused";
+    let egress = EgressProfile::Native;
+    let (text, _) =
+        sbpl_profile_for_spawn(&processes[0], tmpdir, egress, &maps, &code, None).unwrap();
+    let addon = root.join("app/addon.node").display().to_string();
+    assert!(allowed(&text, "file-map-executable", &addon), "{text}");
+}
+
+/// The program's own folder stays whole, also where the script is below it.
+#[test]
+fn only_the_project_around_the_script_is_narrowed() {
+    let (_dir, root) = project();
+    let exe = root.join("bin/python3");
+    write_fake_macho(&exe, &[], &[]);
+    let argv = [exe.clone(), root.join("dist/index.js")].map(|path| path.display().to_string());
+    let code = server_code(&exe, &argv, &code_map_dirs(&exe, &argv));
+    assert!(code.contains(&root), "{code:?}");
+}
+
+/// A library of the project that the program links is needed like the script.
+#[test]
+fn a_linked_library_of_the_project_is_code_of_the_server() {
+    let (_dir, root) = project();
+    let exe = root.join("venv/bin/python3");
+    let library = root.join("app/lib/libfoo.dylib");
+    write_fake_macho(&library, &[], &[]);
+    write_fake_macho(&exe, &[&library.display().to_string()], &[]);
+    let script = root.join("app/dist/index.js");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "").unwrap();
+    let argv = [&exe, &script].map(|path| path.display().to_string());
+    let maps = code_map_dirs(&exe, &argv);
+    let code = server_code(&exe, &argv, &maps);
+    assert!(code.contains(&library), "{code:?}");
+    assert!(!code.contains(&root.join("app")), "{code:?}");
+    let profile = |shared: &str| {
+        let policy = format!(
+            r#"runtime {{ filesystem {{ allow "DIR/venv" mode="exec"; allow "DIR/app/dist" mode="exec"{shared} }} }}
+               tool "a" {{ filesystem {{ allow "DIR/a" argument=#false }} }}
+               tool "b" {{ filesystem {{ allow "DIR/app" argument=#false }} }}"#
+        );
+        let tmpdir = "/private/tmp/mcp-writ-unused";
+        let egress = EgressProfile::Native;
+        let process = &processes_in(&root, &policy)[0];
+        sbpl_profile_for_spawn(process, tmpdir, egress, &maps, &code, None)
+    };
+    let err = profile("").unwrap_err().to_string();
+    assert!(err.contains("libfoo.dylib"), "{err}");
+    let (text, _) = profile(r#"; allow "DIR/app/lib" mode="exec""#).unwrap();
+    let library = library.display().to_string();
+    assert!(allowed(&text, "file-map-executable", &library), "{text}");
+    let data = root.join("app/x").display().to_string();
+    assert!(!allowed(&text, "file-read-data", &data), "{text}");
+}
+
+/// The shell that starts the server is needed by every process.
+#[cfg(unix)]
+#[test]
+fn a_tool_that_alone_has_the_shell_of_the_launch_stops_it() {
+    assert!(launched_by_shell(Path::new("/opt/x/bin/node"), "node"));
+    assert!(!launched_by_shell(
+        Path::new("/opt/x/bin/node"),
+        "/opt/x/bin/node"
+    ));
+    let (_dir, root) = project();
+    let tools = r#"tool "a" { filesystem { allow "DIR/a" argument=#false } }
+        tool "b" { filesystem { allow "/bin/bash" argument=#false } }"#;
+    let shell = [PathBuf::from(LAUNCH_SHELL)];
+    let processes = processes_in(&root, tools);
+    let err = places_of_others(&processes[0], &[], &shell).unwrap_err();
+    assert!(err.to_string().contains(LAUNCH_SHELL), "{err}");
+    places_of_others(&processes[1], &[], &shell).unwrap();
+    // Not needed where the program runs under its own name.
+    places_of_others(&processes[0], &[], &[]).unwrap();
+    let shared = r#"runtime { filesystem { allow "/bin/bash" mode="exec" } }"#;
+    let processes = processes_in(&root, &format!("{shared}\n{tools}"));
+    places_of_others(&processes[0], &[], &shell).unwrap();
 }
 
 #[test]
@@ -606,6 +1030,7 @@ fn a_file_with_a_second_name_in_the_range_stops_a_worker() {
     assert!(err.to_string().contains("hard link"), "{err}");
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn test_grant_records_canonical_path_with_spelled_reason() {
     // The recorded grant must name the path the SBPL line actually
@@ -679,6 +1104,7 @@ fn test_sbpl_exec_policy_paths_map_executable() {
     assert_eq!(grant.origin, GrantOrigin::Policy);
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn test_sbpl_exec_policy_path_denied_overlap_rejected() {
     let mut policy = default_policy();
@@ -738,6 +1164,7 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
         "/private/tmp/mcp-writ-unused",
         EgressProfile::Native,
         &maps,
+        &[],
         Some(&discovery),
     )
     .unwrap();
@@ -801,6 +1228,7 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
         "/private/tmp/mcp-writ-unused",
         EgressProfile::Native,
         &maps,
+        &[],
         Some(&discovery),
     )
     .unwrap();
@@ -847,6 +1275,7 @@ fn test_unscanned_discovery_evidence_narrows_derived_exec_roots() {
         "/private/tmp/mcp-writ-unused",
         EgressProfile::Native,
         &maps,
+        &[],
         Some(&discovery),
     )
     .unwrap();
@@ -877,6 +1306,7 @@ fn test_unscanned_discovery_evidence_narrows_derived_exec_roots() {
         "/private/tmp/mcp-writ-unused",
         EgressProfile::Native,
         &maps,
+        &[],
         Some(&discovery),
     )
     .unwrap();
@@ -1825,6 +2255,7 @@ fn discovery_profile_remains_owner_readable_with_a_restrictive_umask() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), profile);
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_file() {
     use std::os::unix::fs::PermissionsExt;
@@ -1863,6 +2294,7 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
         render_tmpdir,
         EgressProfile::Native,
         &maps,
+        &[],
         Some(&discovery),
     )
     .unwrap();
@@ -1921,6 +2353,7 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
     assert!(!Path::new(&file).exists());
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn only_the_developer_tool_stubs_count_as_shims() {
     assert!(is_apple_developer_shim(Path::new("/usr/bin/git")));

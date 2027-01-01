@@ -618,6 +618,16 @@ pub struct FsPolicy {
     pub secret_overlay: bool,
 }
 
+impl FsPolicy {
+    /// Everything it allows, whatever the mode.
+    pub(crate) fn allows(&self) -> impl Iterator<Item = &String> {
+        self.read_only
+            .iter()
+            .chain(&self.read_write)
+            .chain(&self.executable)
+    }
+}
+
 impl Default for FsPolicy {
     fn default() -> Self {
         Self {

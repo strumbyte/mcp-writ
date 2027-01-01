@@ -909,6 +909,7 @@ impl Warden {
                     tmpdir.path().to_string_lossy().as_ref(),
                     macos_sandbox::EgressProfile::Native,
                     &opts.exec_map_dirs,
+                    &opts.server_code,
                     opts.discovery_grants.as_ref(),
                 )
                 .map_err(|e| ("profile build failed", e))?;

@@ -15,7 +15,7 @@ use crate::policy::{Policy, TransportType};
 
 use super::super::SpawnOptions;
 use super::super::windows_sandbox::{WinSpawnError, WinStage};
-use super::{control, fail_os_controls, observation, planned, unconfirmed};
+use super::{control, fail_os_controls, observation, planned};
 
 pub(crate) fn os_controls(
     policy: &Policy,
@@ -831,10 +831,13 @@ pub(crate) fn os_limitations(
     out: &mut Vec<String>,
     mechanism: WindowsNativeMechanism,
 ) {
-    out.extend(unconfirmed(policy, mechanism));
     if mechanism == WindowsNativeMechanism::Psec {
         if policy.uses_isolation() {
             out.push(super::super::psec_spec::EXECUTE_NOT_SEPARATE.to_string());
+        }
+        let outbound = &policy.network.outbound;
+        if !outbound.allowed.is_empty() || !outbound.allowed_cidrs.is_empty() {
+            out.push(super::super::psec_spec::NAME_LOOKUP_OPEN.to_string());
         }
         out.push(
             "PSEC is a conditional mechanism (contract validated on a \

@@ -36,7 +36,7 @@ $wiWork = Join-Path $wiRun 'work'
 $wiEvidence = Join-Path $wiRun 'evidence'
 $wiSandbox = Join-Path $wiWork 'sandbox-dirs'
 $wiLog = Join-Path $wiRun 'test-output.txt'
-$wiVars = @('TEMP', 'TMP', 'MCP_WRIT_REQUIRE_WINISO_TESTS', 'MCP_WRIT_WINISO_TEST_ROOT', 'MCP_WRIT_WINISO_EVIDENCE_DIR', 'WINISO_RO_DIR', 'WINISO_RW_DIR', 'WINISO_DENY_DIR', 'WINISO_UNGRANTED_DIR', 'WINISO_NET_ADDR')
+$wiVars = @('TEMP', 'TMP', 'MCP_WRIT_REQUIRE_WINISO_TESTS', 'MCP_WRIT_REQUIRE_E2E_TESTS', 'MCP_WRIT_WINISO_TEST_ROOT', 'MCP_WRIT_WINISO_EVIDENCE_DIR', 'WINISO_RO_DIR', 'WINISO_RW_DIR', 'WINISO_DENY_DIR', 'WINISO_UNGRANTED_DIR', 'WINISO_NET_ADDR')
 $wiOldEnv = @{}
 foreach ($wiVar in $wiVars) { $wiOldEnv[$wiVar] = [Environment]::GetEnvironmentVariable($wiVar, 'Process') }
 New-Item -ItemType Directory -Path $wiWork, $wiEvidence, $wiSandbox -Force | Out-Null
@@ -152,6 +152,8 @@ try {
     $env:TEMP = $wiWork
     $env:TMP = $wiWork
     $env:MCP_WRIT_REQUIRE_WINISO_TESTS = '1'
+    # workers_e2e skips through skip_e2e_test, which only this one stops.
+    $env:MCP_WRIT_REQUIRE_E2E_TESTS = '1'
     $env:MCP_WRIT_WINISO_TEST_ROOT = $wiWork
     $env:MCP_WRIT_WINISO_EVIDENCE_DIR = Join-Path $wiEvidence 'e2e'
 
@@ -316,7 +318,7 @@ try {
     }
 
     # ── cargo e2e (golden contract + live legs under REQUIRE) ──────
-    $wiCargoArgs = @('test', '--locked', '--test', 'windows_isolation_e2e', '--', '--nocapture')
+    $wiCargoArgs = @('test', '--locked', '--test', 'windows_isolation_e2e', '--test', 'workers_e2e', '--', '--nocapture')
     Write-Host ('cargo ' + ($wiCargoArgs -join ' '))
     [IO.File]::AppendAllText($wiLog, 'cargo ' + ($wiCargoArgs -join ' ') + "`n", $wiUtf8)
     $wiSavedPreference = $ErrorActionPreference
@@ -329,16 +331,16 @@ try {
         }
         $wiCode = $LASTEXITCODE
     } finally { $ErrorActionPreference = $wiSavedPreference }
-    if ($wiCode -ne 0) { throw "cargo test windows_isolation_e2e failed (exit $wiCode); see $wiLog" }
+    if ($wiCode -ne 0) { throw "cargo test failed (exit $wiCode); see $wiLog" }
 
     # ── Test inventory — the count gate compares the run against the
-    #    binary's own `--list`, never a hardcoded number that silently
+    #    binaries' own `--list`, never a hardcoded number that silently
     #    rots when a leg is added ──────────────────────────────────
     $wiListOutput = $null
     $wiSavedPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $wiListOutput = & cargo test --locked --test windows_isolation_e2e -- --list 2>&1
+        $wiListOutput = & cargo test --locked --test windows_isolation_e2e --test workers_e2e -- --list 2>&1
         $wiListCode = $LASTEXITCODE
     } finally { $ErrorActionPreference = $wiSavedPreference }
     foreach ($wiLine in $wiListOutput) {

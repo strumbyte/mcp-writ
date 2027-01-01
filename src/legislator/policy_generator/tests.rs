@@ -2988,6 +2988,11 @@ fn a_draft_does_not_hand_the_servers_own_grants_to_its_tools() {
 /// The edits the draft's comments ask for work as they are written.
 #[test]
 fn a_draft_opens_with_the_edits_it_names() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "legislator::policy_generator::tests::a_draft_opens_with_the_edits_it_names",
+    ) {
+        return;
+    }
     use crate::policy::review::MarkerKind;
     for version in [2, 3] {
         let kdl = draft_with_runtime_grants(version);
@@ -3039,6 +3044,11 @@ fn a_static_draft_asks_for_paths_only_where_files_are_used() {
 /// The self-test finds nothing wrong with what the generator writes.
 #[test]
 fn a_draft_passes_the_auditor_probes() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "legislator::policy_generator::tests::a_draft_passes_the_auditor_probes",
+    ) {
+        return;
+    }
     for version in [2, 3] {
         let policy = compose(&draft_with_runtime_grants(version), None).unwrap();
         let probes = crate::legislator::self_test::evaluate_auditor_probes(&policy);

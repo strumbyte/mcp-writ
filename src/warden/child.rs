@@ -49,7 +49,7 @@ pub(crate) use running::{NamespacedReportSource, NamespacedRuntime};
 /// signals, and the group kill happens only after the capture phase.
 /// macOS shares this helper outside the child module because its
 /// synchronous sandbox child type has the same teardown contract.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub(super) fn freeze_kill_unix_descendants(root_pid: u32, pgid: u32) {
     let descendants = capture_frozen_descendants(root_pid, pgid);
     kill_unix_process_group(pgid);

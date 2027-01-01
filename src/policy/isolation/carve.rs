@@ -543,6 +543,12 @@ impl Scan {
             }
             scanned.push(grant);
             let Ok(live) = self.live_at(grant) else {
+                // It gets no grant, but may be open by its own permissions
+                // or have a second name, as any other denied place.
+                let text = crate::pathutil::to_match_string(grant);
+                if let Some(deny) = self.denies.iter().position(|deny| deny.covers(&text)) {
+                    self.note_denied(grant.clone(), deny)?;
+                }
                 continue;
             };
             if live.is_empty() {
@@ -563,23 +569,30 @@ impl Scan {
             if self.denied.iter().any(|place| place.path == path) {
                 continue;
             }
-            match fsops::object(&path) {
-                Ok(object) if object.kind != Kind::Link => self.denied.push(DeniedPlace {
-                    path,
-                    is_dir: object.kind == Kind::Dir,
-                    deny: index,
-                }),
-                Ok(_) => {}
-                Err(e) if fsops::is_absent(&e) => {}
-                // Whatever hides it from this process hides it from the
-                // server, or it is reported as unverified below.
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    self.unverified.insert(path);
-                }
-                Err(error) => return Err(ScanError::Read { path, error }),
-            }
+            self.note_denied(path, index)?;
         }
         Ok(links)
+    }
+
+    /// Record the place at `path`, which the deny at `deny` covers, if there
+    /// is one.
+    fn note_denied(&mut self, path: PathBuf, deny: usize) -> Result<(), ScanError> {
+        match fsops::object(&path) {
+            Ok(object) if object.kind != Kind::Link => self.denied.push(DeniedPlace {
+                path,
+                is_dir: object.kind == Kind::Dir,
+                deny,
+            }),
+            Ok(_) => {}
+            Err(e) if fsops::is_absent(&e) => {}
+            // Whatever hides it from this process hides it from the server,
+            // or it is reported as unverified below.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                self.unverified.insert(path);
+            }
+            Err(error) => return Err(ScanError::Read { path, error }),
+        }
+        Ok(())
     }
 
     fn scan_tree(
@@ -1012,28 +1025,72 @@ impl Scan {
         grants: &[PathBuf],
         budget: &mut Budget,
     ) -> Result<(), ScanError> {
+        let (linked, unlisted) = self.second_names(grants, None, budget)?;
+        self.unverified.extend(unlisted);
+        self.unverified.extend(self.excluded.iter().cloned());
+        self.linked = linked;
+        Ok(())
+    }
+
+    /// Refuse when a file in one of `places`, which other rules than the
+    /// denies close, has another name that stays readable in `grants`.
+    /// `closed` tells whether those rules close a path. Returns the folders
+    /// that could not be searched.
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+    pub(crate) fn refuse_names_outside(
+        &self,
+        places: impl Iterator<Item = PathBuf>,
+        grants: &[PathBuf],
+        closed: &dyn Fn(&Path) -> bool,
+        limits: ScanLimits,
+    ) -> Result<BTreeSet<PathBuf>, ScanError> {
+        let mut scan = Self {
+            denies: self.denies.clone(),
+            excluded: self.excluded.clone(),
+            foreign: self.foreign.clone(),
+            ..Self::default()
+        };
+        for place in places {
+            scan.note_denied(place, 0)?;
+        }
+        let (_, unlisted) = scan.second_names(grants, Some(closed), &mut Budget::new(limits))?;
+        scan.unverified.extend(unlisted);
+        Ok(scan.unverified)
+    }
+
+    /// The files in the denied places that have more than one name, and the
+    /// folders there that cannot be listed. An error when `grants` reach
+    /// another name. With `closed`, only what it names counts as denied
+    /// there, and it keeps other names closed as a deny does.
+    fn second_names(
+        &self,
+        grants: &[PathBuf],
+        closed: Option<&dyn Fn(&Path) -> bool>,
+        budget: &mut Budget,
+    ) -> Result<(HashMap<FileIdentity, PathBuf>, BTreeSet<PathBuf>), ScanError> {
         budget.restart();
         let mut linked: HashMap<FileIdentity, PathBuf> = HashMap::new();
         let unlisted = self.walk_denied(budget, &mut |path| {
             if let Some(object) = object_at(path)?
                 && object.kind == Kind::File
                 && object.links > 1
+                && closed.is_none_or(|closed| closed(path))
             {
                 linked.insert(object.identity, path.to_path_buf());
             }
             Ok(())
         })?;
-        self.unverified.extend(unlisted);
-        self.unverified.extend(self.excluded.iter().cloned());
         let Some(first) = linked.values().min().cloned() else {
-            return Ok(());
+            return Ok((linked, unlisted));
         };
+        let closed = |path: &Path| closed.is_some_and(|closed| closed(path));
         budget.restart();
         // The index a listing reports can differ from the file's own on
         // stacked file systems, so every file is asked.
         self.walk_allowed(grants, budget, &mut |seen| {
             let path = match seen {
                 Seen::Object(path) => path,
+                Seen::Unlisted(folder) if closed(folder) => return Ok(()),
                 Seen::Unlisted(folder) => {
                     return Err(ScanError::HiddenNames {
                         denied: first.clone(),
@@ -1045,15 +1102,16 @@ impl Scan {
                 return Ok(());
             };
             match linked.get(&object.identity) {
-                Some(denied) if !self.is_denied(path) => Err(ScanError::HardLink {
-                    denied: denied.clone(),
-                    alias: path.to_path_buf(),
-                }),
+                Some(denied) if !self.is_denied(path) && !closed(path) => {
+                    Err(ScanError::HardLink {
+                        denied: denied.clone(),
+                        alias: path.to_path_buf(),
+                    })
+                }
                 _ => Ok(()),
             }
         })?;
-        self.linked = linked;
-        Ok(())
+        Ok((linked, unlisted))
     }
 }
 

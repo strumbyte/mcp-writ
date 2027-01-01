@@ -526,7 +526,11 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
     }
 
     #[cfg(windows)]
-    if processes.len() > 1 && skip_reason.is_none() {
+    if processes.len() > 1
+        && skip_reason.is_none()
+        && args.windows_mechanism.unwrap_or_default()
+            == crate::execution::WindowsNativeMechanism::AppContainer
+    {
         let processes: Vec<_> = processes
             .iter()
             .map(|p| (p.worker.as_deref().unwrap_or_default(), &p.policy))
@@ -564,7 +568,20 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
     let spawn_opts = {
         let mut opts = spawn_opts;
         if let Some((argv, exe)) = launch.as_ref() {
-            opts.exec_map_dirs = crate::warden::macos_sandbox::code_map_dirs(exe, argv);
+            use crate::policy::HashType::{Binary, Entrypoint};
+            use crate::warden::macos_sandbox::{
+                LAUNCH_SHELL, code_map_dirs, launched_by_shell, server_code,
+            };
+            opts.exec_map_dirs = code_map_dirs(exe, argv);
+            opts.server_code = server_code(exe, argv, &opts.exec_map_dirs);
+            // A pinned program runs from a copy, so never under its own name.
+            let pinned = policy.hash_entries.iter().any(|entry| {
+                matches!(entry.hash_type, Binary | Entrypoint)
+                    && crate::workload::same_file(std::path::Path::new(&entry.target), exe)
+            });
+            if pinned || launched_by_shell(exe, argv.first().map_or("", String::as_str)) {
+                opts.server_code.push(LAUNCH_SHELL.into());
+            }
         }
         opts
     };

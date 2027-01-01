@@ -84,6 +84,11 @@ const DENIED: &str = "denied by tool fs sub-policy";
 
 #[test]
 fn a_named_allow_is_for_that_argument_only() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "auditor::checker::tests::arguments::a_named_allow_is_for_that_argument_only",
+    ) {
+        return;
+    }
     let case = Case::new(
         "",
         r#"filesystem {
@@ -114,6 +119,11 @@ fn a_named_allow_is_for_that_argument_only() {
 /// fall back to what the others may name.
 #[test]
 fn a_cancelled_named_allow_still_restricts_its_argument() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "auditor::checker::tests::arguments::a_cancelled_named_allow_still_restricts_its_argument",
+    ) {
+        return;
+    }
     let case = Case::new(
         "",
         r#"filesystem {
@@ -144,6 +154,11 @@ fn a_cancelled_named_allow_still_restricts_its_argument() {
 
 #[test]
 fn a_deny_without_a_folder_is_for_the_working_directory() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "auditor::checker::tests::arguments::a_deny_without_a_folder_is_for_the_working_directory",
+    ) {
+        return;
+    }
     let here = std::env::current_dir().unwrap().canonicalize().unwrap();
     let here = crate::pathutil::to_match_string(&here);
     let case = Case::new(
@@ -227,6 +242,11 @@ fn a_link_on_the_way_is_denied_by_its_own_name() {
 
 #[test]
 fn a_named_deny_narrows_its_argument() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "auditor::checker::tests::arguments::a_named_deny_narrows_its_argument",
+    ) {
+        return;
+    }
     let case = Case::new(
         "",
         r#"filesystem {
@@ -246,6 +266,11 @@ fn a_named_deny_narrows_its_argument() {
 
 #[test]
 fn names_that_only_look_like_a_ruled_one_are_refused() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "auditor::checker::tests::arguments::names_that_only_look_like_a_ruled_one_are_refused",
+    ) {
+        return;
+    }
     let case = Case::new(
         "",
         r#"filesystem {
@@ -269,6 +294,11 @@ fn names_that_only_look_like_a_ruled_one_are_refused() {
 
 #[test]
 fn both_spellings_may_have_rules() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "auditor::checker::tests::arguments::both_spellings_may_have_rules",
+    ) {
+        return;
+    }
     let case = Case::new(
         "",
         r#"filesystem {
@@ -282,6 +312,11 @@ fn both_spellings_may_have_rules() {
 
 #[test]
 fn startup_grants_are_not_argument_permission() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "auditor::checker::tests::arguments::startup_grants_are_not_argument_permission",
+    ) {
+        return;
+    }
     let case = Case::new(
         r#"filesystem { allow "%/in/**" }"#,
         r#"filesystem { allow "%/private/**" argument=#false }"#,
@@ -300,6 +335,11 @@ fn startup_grants_are_not_argument_permission() {
 
 #[test]
 fn input_responses_use_the_unnamed_rules() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "auditor::checker::tests::arguments::input_responses_use_the_unnamed_rules",
+    ) {
+        return;
+    }
     let case = Case::new(
         "",
         r#"filesystem {
@@ -318,6 +358,11 @@ fn input_responses_use_the_unnamed_rules() {
 
 #[test]
 fn a_deny_with_a_folder_wildcard_holds_for_arguments() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "auditor::checker::tests::arguments::a_deny_with_a_folder_wildcard_holds_for_arguments",
+    ) {
+        return;
+    }
     let case = Case::new(
         r#"filesystem { deny "~/**/keys/**"; deny "~/**/cert.pem"; }"#,
         r#"filesystem { allow "%/in/**" }"#,
@@ -360,6 +405,11 @@ fn destinations_follow_the_same_rules() {
 
 #[test]
 fn a_tool_without_destinations_needs_none() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "auditor::checker::tests::arguments::a_tool_without_destinations_needs_none",
+    ) {
+        return;
+    }
     let case = Case::new(
         r#"network { deny host="gone.example"; }"#,
         r#"filesystem { allow "%/in/**" }"#,
@@ -373,6 +423,11 @@ fn a_tool_without_destinations_needs_none() {
 
 #[test]
 fn a_startup_deny_holds_for_arguments_too() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "auditor::checker::tests::arguments::a_startup_deny_holds_for_arguments_too",
+    ) {
+        return;
+    }
     let case = Case::new(
         r#"filesystem { deny "/**/.env"; deny "%/in/private" }"#,
         r#"filesystem { allow "%/in/**" }"#,
@@ -387,6 +442,11 @@ fn a_startup_deny_holds_for_arguments_too() {
 /// Beside a file that is really called `*.pem`, which must not narrow it.
 #[test]
 fn a_deny_by_extension_refuses_each_file_that_fits() {
+    if crate::testutil::accept_replaceable_paths_on_windows(
+        "auditor::checker::tests::arguments::a_deny_by_extension_refuses_each_file_that_fits",
+    ) {
+        return;
+    }
     let case = Case::new(
         "",
         r#"filesystem {

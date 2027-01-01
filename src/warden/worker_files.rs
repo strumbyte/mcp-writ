@@ -11,7 +11,7 @@ use crate::enforcement::{
     ControlState, CountStatus, FsAccess, GrantOrigin, GrantSubject, ProcessGrant, WorkerCountRecord,
 };
 use crate::error::{SandboxStage, WardenError};
-use crate::execution::{TargetOs, WindowsNativeMechanism};
+use crate::execution::TargetOs;
 use crate::policy::Policy;
 use crate::policy::grant_binding::GrantBindings;
 use crate::policy::isolation::carve::pattern::DenyPattern;
@@ -139,32 +139,9 @@ pub(crate) fn prepare(
         .collect();
     let files = WorkerFiles { grants, scan };
     if first {
-        files.warn(policy);
+        files.warn();
     }
     Ok(files)
-}
-
-/// Only Linux has shown that a denied part of an allowed range stays closed.
-pub(crate) fn unconfirmed_denies(policy: &Policy) -> Option<&'static str> {
-    let any = policy.uses_isolation() && !policy.fs.denied_paths.is_empty();
-    (any && !cfg!(target_os = "linux")).then_some(
-        "'deny' inside an allowed range is applied, but has not been confirmed on a real machine \
-         with this mechanism, so do not rely on it",
-    )
-}
-
-/// Linux and AppContainer have shown that a server without the permission
-/// cannot start child processes.
-pub(crate) fn unconfirmed_child_ban(
-    policy: &Policy,
-    windows: WindowsNativeMechanism,
-) -> Option<&'static str> {
-    let confirmed = cfg!(target_os = "linux")
-        || (cfg!(windows) && windows == WindowsNativeMechanism::AppContainer);
-    (policy.denies_child_processes() && !confirmed).then_some(
-        "child processes are refused, but this has not been confirmed on a real machine with this \
-         mechanism, so do not rely on it",
-    )
 }
 
 /// How many Landlock rules one worker may have. The kernel takes more, but
@@ -247,7 +224,7 @@ pub(crate) fn counts(policy: &Policy) -> Vec<WorkerCountRecord> {
 
 impl WorkerFiles {
     /// [`FileGrant::withheld`] of the grant with this spelling.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
     pub(crate) fn withheld(&self, spelling: &str) -> Option<&'static str> {
         let grant = self.grants.iter().find(|g| g.spelling == spelling)?;
         grant.withheld()
@@ -402,14 +379,11 @@ impl WorkerFiles {
     }
 
     /// Tell the operator what the scan could not check.
-    fn warn(&self, policy: &Policy) {
+    fn warn(&self) {
         for grant in &self.grants {
             if let Some(reason) = grant.withheld() {
                 tracing::warn!("no access to '{}': {reason}", grant.spelling);
             }
-        }
-        if let Some(text) = unconfirmed_denies(policy) {
-            tracing::warn!("{text}");
         }
         for (paths, what) in [
             (

@@ -1043,8 +1043,12 @@ fn glob_deny_disjoint_collapse_renders_without_overlap() {
         .collect();
     assert_eq!(
         deny_lines,
-        vec!["(deny default)"],
-        "denied_paths are enforced by deny-default plus overlap refusal, not emitted file denies"
+        [
+            "(deny default)",
+            "(deny process-info*)",
+            "(deny file-clone (vnode-type DIRECTORY))",
+        ],
+        "only the denies of every profile: denied_paths are enforced by deny-default plus overlap refusal, not emitted file denies"
     );
     let private = pkg.join("private");
     assert!(

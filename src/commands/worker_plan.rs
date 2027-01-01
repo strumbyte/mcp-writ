@@ -100,11 +100,7 @@ fn reaches_beyond(deny: &str, fs: &FsPolicy, space: &PathSpace) -> bool {
         return false;
     };
     let folder = &deny[..start];
-    let mut allows = fs
-        .read_only
-        .iter()
-        .chain(&fs.read_write)
-        .chain(&fs.executable);
+    let mut allows = fs.allows();
     folder.is_empty() || !allows.any(|allow| space.covers(allow, folder))
 }
 
@@ -251,13 +247,9 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
     use OutlookStatus::{Conditional, Indistinguishable, Planned, Unsupported, Unverified};
     // One row per property: Linux, macOS, AppContainer, PSEC.
     let column = |row: [(OutlookStatus, &'static str); 4]| row[mechanism as usize];
-    let unconfirmed = (
-        Unverified,
-        "applied, but not confirmed on a real machine, so it is no guarantee",
-    );
-    let after_tests = (
-        Unsupported,
-        "refused until the tests on a real machine have passed",
+    let names_at_launch = (
+        Conditional,
+        "what a 'deny' matches at launch stays closed; what gets such a name later may be open",
     );
     let item = |id, used, row| {
         let (status, note) = column(row);
@@ -278,9 +270,13 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                     "folders on the way to a denied place are granted entry by entry; what \
                      appears directly in them later is not reachable",
                 ),
-                unconfirmed,
-                unconfirmed,
-                unconfirmed,
+                (
+                    Planned,
+                    "a wildcard that also fixes the name of a folder on the way covers only what \
+                     exists at launch",
+                ),
+                names_at_launch,
+                names_at_launch,
             ],
         ),
         item(
@@ -288,9 +284,9 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
             no_children,
             [
                 (Planned, "new processes are refused, threads work"),
-                unconfirmed,
                 (Planned, "new processes are refused, threads work"),
-                unconfirmed,
+                (Planned, "new processes are refused, threads work"),
+                (Planned, "new processes are refused, threads work"),
             ],
         ),
         item(
@@ -319,9 +315,20 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                      what reaches into other processes; namespaced gives each process a \
                      PID namespace",
                 ),
-                after_tests,
-                after_tests,
-                after_tests,
+                (
+                    Conditional,
+                    "a place that only other processes may use is taken out of what is read \
+                     automatically; refused where it holds the server's code",
+                ),
+                (
+                    Conditional,
+                    "refused where the existing ACL of a place that only some processes may use \
+                     admits all application packages",
+                ),
+                (
+                    Planned,
+                    "each process gets a security environment of its own",
+                ),
             ],
         ),
         item(
@@ -397,13 +404,6 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
     let mut refusals = Vec::new();
     if let Err(e) = validate_policy_for_target(policy, &mechanism.target()) {
         refusals.push(e.to_string());
-    }
-    if split && mechanism != Mechanism::Linux {
-        refusals.push(format!(
-            "workers \"split\" on {} is {}",
-            mechanism.name(),
-            after_tests.1
-        ));
     }
     for worker in &plan.workers {
         let network = &worker.process_policy.network;

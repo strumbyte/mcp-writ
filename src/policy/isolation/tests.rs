@@ -181,20 +181,20 @@ fn a_split_policy_starts_only_where_the_processes_stay_apart() {
             .all(|p| launch::is_process_policy(&p.policy))
     );
     let windows = target(TargetOs::Windows);
-    launch::check_launch(&policy, &windows).unwrap();
-    let psec = windows.with_native_windows_mechanism(WindowsNativeMechanism::Psec);
-    for target in [target(TargetOs::MacOs), psec] {
-        let err = launch::check_launch(&policy, &target).unwrap_err();
-        assert!(err.to_string().contains("needs 3"), "{err}");
+    let psec = windows
+        .clone()
+        .with_native_windows_mechanism(WindowsNativeMechanism::Psec);
+    for target in [target(TargetOs::MacOs), windows, psec] {
+        launch::check_launch(&policy, &target).unwrap();
     }
-    let err = launch::check_guest_launch(&policy).unwrap_err();
-    // There the system is the first reason.
-    let reason = if cfg!(target_os = "macos") {
-        "needs 3"
-    } else {
-        "separate processes"
+    let container = ExecutionTarget {
+        substrate: crate::execution::ExecutionSubstrate::Container,
+        ..linux
     };
-    assert!(err.to_string().contains(reason), "{err}");
+    let err = launch::check_launch(&policy, &container).unwrap_err();
+    assert!(err.to_string().contains("needs 3"), "{err}");
+    let err = launch::check_guest_launch(&policy).unwrap_err();
+    assert!(err.to_string().contains("separate processes"), "{err}");
     let err = load_kdl_policy_for_resolver(&path, "default").unwrap_err();
     assert!(err.to_string().contains("'dns-gate'"), "{err}");
 }

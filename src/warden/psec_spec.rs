@@ -6,14 +6,15 @@
 //! `external/windows-sdk/ProcessSecurityEnvironment.fbs` (`file_identifier
 //! "PSEC"`, `root_type ProcessSecurityEnvironment`) in the v1.0 wire shape
 //! validated on the measured host (see `docs/validation/windows-isolation.md`):
-//! root table slot 0 carries the inline `version` struct, slots 4/5/6 are the
+//! root table slot 0 carries the inline `version` struct, slot 1 the
+//! `capabilities` string of a spec with allow rules, slots 4/5/6 are the
 //! `fs_read_write` / `fs_read_only` / `fs_deny` string vectors, and slot 7 is
 //! `network_policy` whose `egress` endpoint policy takes `default_action`
 //! (slot 0) and `allow` endpoint rules (slot 1).
 //!
 //! Deliberately absent from the encoding — no evidence supports them on the
 //! measured build and a field the server does not understand is never
-//! silently emitted: `capabilities`, `ui_restrictions`,
+//! silently emitted: `ui_restrictions`,
 //! `disallow_win32k_system_calls` (v2 fields), the `deny`/`except`
 //! endpoint forms, ingress rules, and IPv6 destinations (only IPv4
 //! subnet strings were verified). Every emitted endpoint allow rule pins
@@ -1343,14 +1344,31 @@ fn net_policy_node(allow: &[String]) -> SpecNode {
 /// test below keeps the two spellings in lockstep.
 const SPEC_VERSION: (u16, u16) = (1, 0);
 
+/// Without it the system refuses every connection, whatever the allow rules
+/// say. With it, only the destinations of these rules can be reached, but
+/// names can be looked up. So a spec without allow rules does not have it.
+const EGRESS_CAPABILITY: &str = "internetClient";
+
+/// Say so where a policy with allowed destinations is planned.
+#[cfg(windows)]
+pub(crate) const NAME_LOOKUP_OPEN: &str = "PSEC limits connections to the allowed IPv4 addresses, \
+     but not name lookups: a server that may connect to any address can have Windows look up any \
+     name, and so pass data out in the names";
+
 /// Encode the translated spec — `file_identifier "PSEC"`, `version`
-/// [`SPEC_VERSION`], fs lists at slots 4/5/6, `network_policy` at
-/// slot 7. The egress posture is always present and always
+/// [`SPEC_VERSION`], `capabilities` at slot 1, fs lists at slots 4/5/6,
+/// `network_policy` at slot 7. The egress posture is always present and always
 /// deny-by-default: a PSEC launch either carries the explicit deny or
 /// refuses upstream, so the spec can never accidentally request the
 /// inert allow-default.
 fn encode_spec(ro: &[String], rw: &[String], deny: &[String], allow_ipv4: &[String]) -> Vec<u8> {
     let mut fields: Vec<(usize, FieldV)> = vec![(0, FieldV::Ver(SPEC_VERSION.0, SPEC_VERSION.1))];
+    if !allow_ipv4.is_empty() {
+        fields.push((
+            1,
+            FieldV::Ref(Box::new(SpecNode::Str(EGRESS_CAPABILITY.into()))),
+        ));
+    }
     if !rw.is_empty() {
         fields.push((4, FieldV::Ref(Box::new(SpecNode::StrVec(rw.to_vec())))));
     }
