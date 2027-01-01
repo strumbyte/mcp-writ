@@ -488,6 +488,14 @@ the [guide](guide.md#411-namespaced-run--namespace--tun-tcpudp-proxy-poc).
 > is deliberately a launch flag, not policy — the policy says what must
 > hold; the host decides how it can be delivered.
 
+## Separating the tools
+
+The policies above give one process all permissions of the server. To run the
+tools that write in another process than those that only read, use
+`policy version=4`: extend `examples/policies/v4/filesystem.kdl`, which shows
+the policy to write at its top, or follow
+[Moving a policy to version 4](policy-v4-migration.md).
+
 ## Caveats
 
 - Landlock/seccomp is a Linux-only requirement — sandboxed launch on Linux

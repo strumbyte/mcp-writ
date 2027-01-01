@@ -2121,6 +2121,56 @@ fn version_4_example_policies_match_the_older_ones_and_work_as_shown() {
     }
 }
 
+/// The policies shown in the migration guide and the READMEs load, and those
+/// of version 4 separate the tools as the text says.
+#[test]
+fn policies_in_the_migration_guide_work_as_described() {
+    use mcp_writ::execution::{ExecutionTarget, TargetArch, TargetOs};
+    use mcp_writ::policy::isolation::plan::plan_policy;
+
+    let target = ExecutionTarget {
+        host_os: TargetOs::Linux,
+        substrate_os: TargetOs::Linux,
+        workload_os: TargetOs::Linux,
+        workload_arch: TargetArch::X86_64,
+        ..ExecutionTarget::native()
+    };
+    let dir = make_test_dir("migration_guide");
+    let guide: &[&[&str]] = &[&[], &["read_file", "export", "fetch"]];
+    let readme: &[&[&str]] = &[&["read_file", "write_file"]];
+    for (name, expected) in [
+        ("docs/policy-v4-migration.md", guide),
+        ("docs/policy-v4-migration.ja.md", guide),
+        ("README.md", readme),
+        ("README.ja.md", readme),
+    ] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(name);
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let shown: Vec<&str> = text
+            .split("```kdl\n")
+            .skip(1)
+            .map(|rest| rest.split("```").next().unwrap())
+            .filter(|kdl| name.starts_with("docs") || kdl.contains("policy version=4"))
+            .collect();
+        assert_eq!(shown.len(), expected.len(), "{name}");
+        for (kdl, expected) in shown.iter().zip(expected) {
+            let file = dir.path().join("shown.kdl");
+            std::fs::write(&file, kdl).unwrap();
+            let policy =
+                mcp_writ::policy::kdl_loader::load_kdl_policy_for_target(&file, "", &target)
+                    .unwrap_or_else(|e| panic!("{name}: {e}"))
+                    .bind_to_server(None)
+                    .unwrap();
+            if policy.version < 4 {
+                continue;
+            }
+            let plan = plan_policy(&policy, &target).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let workers: Vec<_> = plan.workers.iter().map(|w| w.tools.join(" ")).collect();
+            assert_eq!(&workers, expected, "{name}");
+        }
+    }
+}
+
 /// Every `examples/policies/*.kdl` must load, and no tool-level `network`
 /// block may declare an allow side its `deny` rules leave unreachable:
 /// at tool level `host="*"`/`cidr` is an ordinary rule evaluated before

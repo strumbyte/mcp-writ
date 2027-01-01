@@ -444,6 +444,31 @@ server "my-mcp-server" {
 }
 ```
 
+v3 までは、サーバーの全ツールが1つのプロセスと、その権限を共有します。`policy version=4` では、権限の違うツールが別々のプロセスで動きます。次の例では、`read_file` を処理するプロセスは書き込めません。
+
+```kdl
+policy version=4
+
+runtime {
+    filesystem {
+        allow "/usr/lib/**" mode="exec"
+        allow "/opt/mcp-server/**" mode="read"
+    }
+}
+
+server "my-mcp-server" {
+    workers "split"
+    tool "read_file" side_effect="read_only" {
+        filesystem { allow "/workspace/**" }
+    }
+    tool "write_file" side_effect="write" {
+        filesystem { allow "/workspace/**" mode="write" }
+    }
+}
+```
+
+書き換えの手順と、まだ使えない場面は[ポリシーを v4 へ移行する](docs/policy-v4-migration.ja.md)を参照してください。
+
 完全な例（`secret-overlay`、`side_effect`、オプトインの `trajectory`、MRTR の `input_responses` 注記を含む）は [policy.example.kdl](policy.example.kdl) を参照してください。Windows ではホスト allowlist と `deny host="*"` の組み合わせはポリシー読み込み時に拒否されます。詳細は [プラットフォーム注記（Windows）](docs/guide.ja.md#プラットフォーム注記windows) を参照してください。
 
 ## 保護範囲と制約
@@ -581,6 +606,7 @@ MITライセンスで公開しています。詳細は [LICENSE](LICENSE) を参
 - [ドキュメント一覧](docs/README.md)
 - [ユーザーガイド](docs/guide.ja.md) / [English guide](docs/guide.md)
 - [ポリシー作成ガイド](docs/policy-authoring.ja.md) / [Writing a policy](docs/policy-authoring.md)
+- [ポリシーを v4 へ移行する](docs/policy-v4-migration.ja.md) / [Moving a policy to version 4](docs/policy-v4-migration.md)
 - [エージェントガイド](docs/agent-guide.ja.md) / [Agent guide](docs/agent-guide.md)
 - [ポリシーの記述例](policy.example.kdl)
 - [モジュールガイド](docs/modules.md)

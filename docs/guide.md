@@ -2613,6 +2613,18 @@ Policy files are written in [KDL](https://kdl.dev/). MCP Writ validates the poli
 | `server` `docker-manifest-hash` | digest + `target=` | No | — | Pinned container image manifest digest; verified at launch, cannot bind the process alone |
 | `server` `tools-list-hash` | `"sha256:<64hex>"` | No | — | v4 digest over the **full advertised** `tools/list` set (not the filtered view). See the first-seen scan text above |
 
+`policy version=4` refuses `defaults.filesystem` and `defaults.network` and adds these:
+
+| Node / property | Description |
+|-----------------|-------------|
+| `runtime` `filesystem` / `network` / `process` | What every process of the server needs to start, at the top level or in a `server`. `secret-overlay` and `nat64` belong in the top-level one |
+| `server` `workers` | `"split"` runs tools with different permissions in separate processes, `"shared"` all tools in one. `control="tool"` names the one that answers everything but tool calls |
+| `tool` `worker` | Tools with the same name share a process |
+| `tool.filesystem` `allow` / `deny` `argument=` | Limits the rule to one argument; `#false` on an `allow` keeps every argument from naming the path |
+| `tool` `process { allow }`, `tool.network` `inbound allow=#true` | Starting child processes and accepting connections, both refused otherwise |
+
+[Writing a policy](policy-authoring.md#policy-version4--per-worker-permissions-early) has the rules and what each system can enforce, and [Moving a policy to version 4](policy-v4-migration.md) the way from an older policy.
+
 ### Path-free tools and runtime filesystem access
 
 An echo, calculator or runtime-status tool may need no path argument even when its process
