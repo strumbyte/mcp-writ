@@ -2208,7 +2208,8 @@ denied outright; a UDP-capable allow rule is unenforced and warned —
 and a `proto=udp`-only `localhost:port` rule emits no `remote tcp`
 rule at all, since SBPL cannot carry the proto qualifier and the emit
 refuses to widen it); applications that ignore the injected proxy env
-have no egress at all — fail-closed but a real compatibility limit;
+reach only the local ports that the policy allows — fail-closed but a
+real compatibility limit;
 the proxy task is trusted code in the launcher — a launcher
 compromise voids the mechanism (for a boundary that does not trust
 the supervisor, Apple Container's VM/NAT isolation is the documented
@@ -2232,11 +2233,11 @@ the boundary; **no fallback** — if the route cannot start it refuses
 rather than substituting the `sandbox-exec`-only path.
 
 The ordinary `run` uses the same proxy for a worker of a
-`policy version=4` server whose destinations are limited, unless they are
-only ports of this machine, which need no proxy (see
-[policy authoring](policy-authoring.md)): `--report` shows it for each
-such worker as `mechanism.selected: "macos-connect-proxy"`, with the
-proxy's counters in `mechanism.connect_proxy`. `plan` shows the mechanism
+`policy version=4` server whose destinations are limited. A worker that may
+reach nothing, or only ports of this machine, needs no proxy (see
+[policy authoring](policy-authoring.md)). `--report` shows the proxy for
+each such worker that was started as
+`mechanism.selected: "macos-connect-proxy"`, with the proxy's counters in `mechanism.connect_proxy`. `plan` shows the mechanism
 of the worker that starts first. The destinations of each worker are in
 `grants` and `denies` of `worker_plan.workers`, and `destination_limits`
 in `worker_plan.mechanisms` says what each mechanism can limit. Up to
@@ -2717,7 +2718,7 @@ Programs that the named command starts in turn must be named as well. `/usr/bin/
 
 **Launch reporting.** The per-launch enforcement report records only what is observable on macOS: SBPL profile generation and private `TMPDIR` creation (build phase, `verified`), the `sandbox-exec` spawn result, and a bounded initial-exit check (~150 ms) on the spawned process — a profile `sandbox-exec` rejects, or a workload that cannot exec, exits within milliseconds, but a workload that simply finishes quickly exits the same way, so an exit inside the window is recorded on `os.sandbox` as the child's termination state while the control stays `unknown` (the exit alone is not evidence the sandbox failed to apply). The per-domain controls (`os.fs`, `os.net.outbound`, `os.net.inbound`, `os.process`) stay `unknown` after a successful spawn: `sandbox-exec` exposes no query for kernel acceptance of individual rules, and a process that survives the window is not proof of it. A missing `sandbox-exec` binary fails the spawn itself (`os.sandbox` → `failed`).
 
-**Opt-in destination control.** The opt-in [`macos-proxy-run`](#413-macos-proxy-run--loopback-connect-proxy-destination-control) route (PR-11 PoC) closes the per-destination gap the table above shows: outbound TCP is pinned to a loopback CONNECT proxy that evaluates the policy's name/IP rules per CONNECT — hostname `allow`/`deny` rules and `cidr=`/`host=` IP rules are OS-enforced there (TCP only; UDP and in-sandbox DNS resolution stay denied). The `run` path and its limitations above are unchanged for policies up to version 3. With `policy version=4`, `run` uses this proxy for each worker whose destinations are limited, unless they are only ports of this machine.
+**Opt-in destination control.** The opt-in [`macos-proxy-run`](#413-macos-proxy-run--loopback-connect-proxy-destination-control) route (PR-11 PoC) closes the per-destination gap the table above shows: outbound TCP is pinned to a loopback CONNECT proxy that evaluates the policy's name/IP rules per CONNECT — hostname `allow`/`deny` rules and `cidr=`/`host=` IP rules are OS-enforced there (TCP only; UDP and in-sandbox DNS resolution stay denied). The `run` path and its limitations above are unchanged for policies up to version 3. With `policy version=4`, `run` uses this proxy for each worker whose destinations are limited, unless it may reach nothing or only ports of this machine.
 
 ### Per-OS enforcement matrix
 

@@ -17,9 +17,10 @@ pub const LIMITATIONS: &[&str] = &[
      SBPL profile denies all UDP egress outright (a UDP-capable allow \
      rule is unenforced on this path, warned at startup)",
     "the workload must use the injected proxy env (or connect to the \
-     listener explicitly): a client that ignores proxy env vars has no \
-     egress at all — that is fail-closed, but it means applications \
-     without proxy support cannot egress",
+     listener explicitly): a client that ignores proxy env vars reaches \
+     only the local ports that the policy allows — that is \
+     fail-closed, but it means applications without proxy support \
+     cannot egress",
     "enforcement relies on the sandbox pinning every outbound TCP \
      connect to loopback — a sibling process on the host that learns \
      the per-launch credential could use the proxy, and a workload \

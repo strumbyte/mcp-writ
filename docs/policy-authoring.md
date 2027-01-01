@@ -597,7 +597,7 @@ How narrow the limit can be depends on the mechanism:
 - If one worker cannot have its rules, none is started, and the message names the worker and what to write instead. `plan` gives the same reason, and `mechanisms` in its `worker_plan` gives one for each of the four mechanisms.
 - Where destinations cannot be limited, write `allow host="*"` on the one tool that needs the network. AppContainer also needs `inbound allow=#true` on that tool. The destination is then not limited, but the other workers still cannot connect.
 - Linux and PSEC refuse `inbound allow=#true`. Use `when environment="…"` to write it for other systems only.
-- On macOS, mcp-writ runs a proxy of its own for each worker with limited destinations, unless they are only ports of this machine. The proxy judges the destination and connects in the worker's place, and `sandbox-exec` stops the worker from connecting by itself. This has limits:
+- On macOS, mcp-writ runs a proxy of its own for each worker with limited destinations, unless it may reach nothing or only ports of this machine. The proxy judges the destination and connects in the worker's place, and `sandbox-exec` stops the worker from connecting by itself. This has limits:
   - Only programs that follow the proxy settings in the environment (`HTTPS_PROXY` and the like) can connect; the connections of others fail. Node.js follows them in 22.x from 22.21.0. From 24.0.0 on, `fetch()` follows them, and `node:http` and `node:https` from 24.5.0 on (`NODE_USE_ENV_PROXY=1` is set too).
   - It carries only TCP, for `https://` and plain `http://` alike. UDP does not work, and an `allow` with `proto="udp"` or `proto="any"` is refused at launch.
   - The proxy looks up host names. The worker itself cannot.

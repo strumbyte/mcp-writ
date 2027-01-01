@@ -122,8 +122,8 @@ pass since.
 - **TCP only.** CONNECT has no UDP equivalent — the profile denies all
   UDP egress; a UDP-capable allow rule is unenforced (warned).
 - **Proxy-env cooperation.** A workload that ignores the injected
-  `http_proxy`/`https_proxy`/`all_proxy` vars has no egress at all —
-  fail-closed, but applications without proxy support cannot egress.
+  `http_proxy`/`https_proxy`/`all_proxy` vars reaches only the local
+  ports that the policy allows — fail-closed, but applications without proxy support cannot egress.
 - **Trusted proxy task.** The proxy runs in the launcher process; a
   launcher compromise voids the mechanism. For a boundary that does
   not trust the supervisor, Apple Container's VM/NAT isolation is the
