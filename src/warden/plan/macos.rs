@@ -255,7 +255,7 @@ pub(crate) fn os_plan_grants(
 /// allows.
 const CONNECT_PROXY_LIMITS: &str = "the allowed destinations are reached through a proxy of \
      this process, named in HTTPS_PROXY and ALL_PROXY: a program that does not use these \
-     variables, UDP, and HTTP without CONNECT do not get out, and host names are not \
+     variables and UDP do not get out, and host names are not \
      resolved inside the sandbox. Loopback, link-local and multicast addresses are refused, \
      except for the ports of this machine that the policy names.";
 

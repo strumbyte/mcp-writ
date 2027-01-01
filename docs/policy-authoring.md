@@ -599,7 +599,7 @@ How narrow the limit can be depends on the mechanism:
 - Linux and PSEC refuse `inbound allow=#true`. Use `when environment="…"` to write it for other systems only.
 - On macOS, mcp-writ runs a proxy of its own for each worker with limited destinations. The proxy judges the destination and connects in the worker's place, and `sandbox-exec` stops the worker from connecting by itself. This has limits:
   - Only programs that follow the proxy settings in the environment (`HTTPS_PROXY` and the like) can connect; the connections of others fail. Node.js follows them in 22.x from 22.21, and from 24.5 on (`NODE_USE_ENV_PROXY=1` is set too).
-  - It carries TCP through `CONNECT`. HTTPS works. Plain `http://` works only if the program uses `CONNECT` for it. UDP does not work, and an `allow` with `proto="udp"` or `proto="any"` is refused at launch.
+  - It carries only TCP, for `https://` and plain `http://` alike. UDP does not work, and an `allow` with `proto="udp"` or `proto="any"` is refused at launch.
   - The proxy looks up host names. The worker itself cannot.
   - This machine can be reached only at a port that the policy names, as in `allow host="localhost" port=8080`, and then without the proxy.
   - A worker with `allow host="*"` and a `deny` uses the proxy too, with the same limits.

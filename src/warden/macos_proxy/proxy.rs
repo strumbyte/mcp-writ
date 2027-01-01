@@ -35,6 +35,11 @@
 //!
 //! The payload is never inspected: after `200 Connection Established`
 //! the two sockets splice raw bytes both ways.
+//!
+//! A program that follows `http_proxy` sends a plain `http://` request to the
+//! proxy itself, as `GET http://host/path`. The authority of that URL is
+//! judged in the same way. The request then goes on as the destination's own
+//! server expects it ([`origin_request`]), and the rest is spliced.
 
 use std::io;
 use std::net::IpAddr;
@@ -58,7 +63,7 @@ use super::{
 /// Counters the report's `proxy_stats` block carries.
 #[derive(Default)]
 pub(crate) struct ProxyStats {
-    /// CONNECT flows allowed and established.
+    /// Flows allowed and established.
     pub accepted: AtomicU64,
     /// Refused at the name layer (`deny host=`/`deny cidr=` on the
     /// authority name, or `deny_all_others` with no covering allow).
@@ -70,7 +75,7 @@ pub(crate) struct ProxyStats {
     pub denied_protected: AtomicU64,
     /// Missing/wrong `Proxy-Authorization`.
     pub denied_auth: AtomicU64,
-    /// Non-CONNECT requests.
+    /// Neither `CONNECT` nor a request for an `http://` URL.
     pub rejected_method: AtomicU64,
     /// Malformed request head or authority.
     pub rejected_head: AtomicU64,
@@ -89,7 +94,7 @@ pub(crate) struct ProxyStats {
     /// closed sockets with no response, counted separately from
     /// policy refusals.
     pub rejected_saturated: AtomicU64,
-    /// Currently open CONNECT tunnels.
+    /// Currently open flows.
     pub active: AtomicUsize,
     pub bytes_to_workload: AtomicU64,
     pub bytes_from_workload: AtomicU64,
@@ -212,7 +217,9 @@ impl ConnectProxy {
                 return;
             }
         };
-        if !method.eq_ignore_ascii_case("connect") {
+        let connect = method.eq_ignore_ascii_case("connect");
+        let url = http_url(target);
+        if !connect && url.is_none() {
             self.stats.rejected_method.fetch_add(1, Ordering::Relaxed);
             let _ = inbound.write_all(RESPONSE_405).await;
             return;
@@ -222,7 +229,13 @@ impl ConnectProxy {
             let _ = inbound.write_all(RESPONSE_407).await;
             return;
         }
-        let (host, port) = match parse_connect_target(target) {
+        // What the destination gets before anything else, if not a tunnel.
+        let parsed = match url {
+            Some((authority, path)) if !connect => parse_http_authority(authority)
+                .and_then(|dest| Ok((dest, Some(origin_request(&head, authority, path)?)))),
+            _ => parse_connect_target(target).map(|dest| (dest, None)),
+        };
+        let ((host, port), request) = match parsed {
             Ok(v) => v,
             Err(()) => {
                 self.stats.rejected_head.fetch_add(1, Ordering::Relaxed);
@@ -295,7 +308,11 @@ impl ConnectProxy {
             let _ = inbound.write_all(RESPONSE_502).await;
             return;
         };
-        if inbound.write_all(RESPONSE_200).await.is_err() {
+        let begun = match &request {
+            Some(request) => outbound.write_all(request).await,
+            None => inbound.write_all(RESPONSE_200).await,
+        };
+        if begun.is_err() {
             return;
         }
         // Bytes the client already pipelined after the request head
@@ -746,6 +763,90 @@ fn parse_connect_target(target: &str) -> Result<(ConnectHost, u16), ()> {
     Ok((ConnectHost::Name(host), port))
 }
 
+/// `http://authority/path` → (authority, the rest), for any other target
+/// `None`.
+fn http_url(target: &str) -> Option<(&str, &str)> {
+    const SCHEME: &str = "http://";
+    let scheme = target.get(..SCHEME.len())?;
+    if !scheme.eq_ignore_ascii_case(SCHEME) {
+        return None;
+    }
+    let rest = &target[SCHEME.len()..];
+    Some(rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len())))
+}
+
+/// The authority of an `http://` URL: as for `CONNECT`, but port 80 may be
+/// left out.
+fn parse_http_authority(authority: &str) -> Result<(ConnectHost, u16), ()> {
+    let has_port = match authority.strip_prefix('[') {
+        Some(rest) => !rest.ends_with(']'),
+        None => authority.contains(':'),
+    };
+    if has_port {
+        parse_connect_target(authority)
+    } else {
+        parse_connect_target(&format!("{authority}:80"))
+    }
+}
+
+/// The head of a request to the proxy as the destination's server gets it:
+/// the URL without its authority, which becomes `Host`, and without what
+/// concerns only the connection to the proxy, its credential above all. The
+/// server is asked to close after its answer, because the next request on the
+/// connection may be for another destination.
+fn origin_request(head: &[u8], authority: &str, path: &str) -> Result<Vec<u8>, ()> {
+    let text = std::str::from_utf8(head).map_err(|_| ())?;
+    let mut lines = text.strip_suffix("\r\n\r\n").ok_or(())?.split("\r\n");
+    let mut first = lines.next().ok_or(())?.split_whitespace();
+    let (method, version) = (first.next().ok_or(())?, first.nth(1).ok_or(())?);
+    if path.contains('#') || first.next().is_some() {
+        return Err(());
+    }
+    let fields = lines
+        .map(|line| {
+            let (name, value) = line.split_once(':').ok_or(())?;
+            // Some servers take a bare CR or LF for the end of a line, and a
+            // line that begins with a blank for more of the one before.
+            let odd = |c: char| c.is_whitespace() || c.is_control();
+            if name.is_empty() || name.contains(odd) || value.contains(['\r', '\n', '\0']) {
+                return Err(());
+            }
+            Ok((name, value.trim()))
+        })
+        .collect::<Result<Vec<_>, ()>>()?;
+    let is = |name: &str, other: &str| name.eq_ignore_ascii_case(other);
+    let for_proxy = |name: &str| {
+        const ALWAYS: [&str; 6] = [
+            "host",
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "proxy-authorization",
+            "upgrade",
+        ];
+        ALWAYS.iter().any(|other| is(name, other))
+            || fields
+                .iter()
+                .filter(|(field, _)| is(field, "connection"))
+                .flat_map(|(_, value)| value.split(','))
+                // What says how long the body is always goes along.
+                .any(|named| {
+                    is(name, named.trim())
+                        && !is(name, "content-length")
+                        && !is(name, "transfer-encoding")
+                })
+    };
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    let mut request = format!("{method} {slash}{path} {version}\r\nHost: {authority}\r\n");
+    for (name, value) in &fields {
+        if !for_proxy(name) {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    Ok(request.into_bytes())
+}
+
 /// Resolve an allowed name through the host resolver (the proxy runs
 /// outside the sandbox) into the deduplicated IP set the dial will
 /// try, keeping the resolver's preference order (RFC 6724 — sorting
@@ -865,6 +966,63 @@ mod tests {
         let (m, t) = parse_request_line(head).unwrap();
         assert_eq!(m, "CONNECT");
         assert_eq!(t, "example.com:443");
+    }
+
+    #[test]
+    fn only_an_http_url_is_taken_apart() {
+        for (target, parts) in [
+            ("http://a.test/x?y", Some(("a.test", "/x?y"))),
+            ("HTTP://a.test:8080", Some(("a.test:8080", ""))),
+            ("http://a.test?y", Some(("a.test", "?y"))),
+            ("http://[::1]/", Some(("[::1]", "/"))),
+            ("https://a.test/", None),
+            ("/x", None),
+            ("a.test:80", None),
+            ("http:/é", None),
+        ] {
+            assert_eq!(http_url(target), parts, "{target}");
+        }
+        for (authority, port) in [
+            ("a.test", 80),
+            ("a.test:8080", 8080),
+            ("192.0.2.1", 80),
+            ("[2001:db8::1]", 80),
+            ("[2001:db8::1]:81", 81),
+        ] {
+            assert_eq!(parse_http_authority(authority).unwrap().1, port);
+        }
+        for wrong in ["", "u@a.test", "a.test:", "a.test:0", "[a.test]", "[::1"] {
+            assert!(parse_http_authority(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_request_goes_on_without_what_is_for_the_proxy() {
+        let origin = |head: &str, path: &str| {
+            origin_request(head.as_bytes(), "a.test", path).map(|r| String::from_utf8(r).unwrap())
+        };
+        let head = "POST http://a.test/x HTTP/1.1\r\nHOST: other.test\r\n\
+                    Proxy-Authorization: Basic c2VjcmV0\r\nproxy-connection: keep-alive\r\n\
+                    Connection: keep-alive, X-Hop, Content-Length\r\nx-hop: 1\r\n\
+                    Accept:*/*\r\nContent-Length: 2\r\n\r\n";
+        assert_eq!(
+            origin(head, "/x").unwrap(),
+            "POST /x HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\n\
+             Content-Length: 2\r\nConnection: close\r\n\r\n"
+        );
+        let bare = "GET http://a.test?y HTTP/1.0\r\n\r\n";
+        assert!(origin(bare, "?y").unwrap().starts_with("GET /?y HTTP/1.0"));
+        assert!(origin(bare, "/#y").is_err());
+        for line in [
+            "X: a\nProxy-Authorization: Basic c2VjcmV0",
+            "X: a\r\n folded: b",
+            "X : a",
+            ": a",
+            "no colon",
+        ] {
+            let head = format!("GET http://a.test/ HTTP/1.1\r\n{line}\r\n\r\n");
+            assert!(origin(&head, "/").is_err(), "{line:?}");
+        }
     }
 
     #[test]

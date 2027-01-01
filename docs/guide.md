@@ -2161,7 +2161,8 @@ reproducible diagnostics only.
   local client cannot piggyback the listener without it (`407` +
   `denied_auth` counter).
 - Per CONNECT: the proxy parses the authority, refuses malformed
-  heads (>8 KiB) and non-CONNECT methods, rejects
+  heads (>8 KiB) and everything but `CONNECT` and requests for an
+  `http://` URL, rejects
   loopback/unspecified/link-local/multicast destinations **before**
   policy evaluation (SSRF guard — on the host network those address
   host services), then evaluates name rules for hostname targets
@@ -2184,6 +2185,10 @@ reproducible diagnostics only.
   `sandbox.network_allowed`. Kernel-level SBPL denies (a direct
   connect bypassing the proxy) are unobservable to user space — the
   audited deny is the proxy's own evaluation result.
+- A plain `http://` request, which programs send to the proxy itself
+  (`GET http://host/path`), is judged by the authority of its URL in the
+  same way. It goes on to the destination with that authority as `Host`
+  and without the proxy's credential, one request per connection.
 - Name→IP grants minted by the proxy's own resolutions carry a fixed
   5-minute cap — `getaddrinfo` does not expose answer TTLs — and only
   re-authorize addresses the resolver actually vended for an allowed
@@ -2211,7 +2216,7 @@ stronger route — the `container` backend's host-side gate is a
 separate design, not implemented here); a host process that learns
 the credential could use the proxy; kernel SBPL denies leave no audit
 record, and protocol-level refusals (malformed head, non-CONNECT
-method, missing credential) bump `proxy_stats` counters only —
+request without an `http://` URL, missing credential) bump `proxy_stats` counters only —
 `sandbox.network_denied` records destination verdicts; the
 minted-grant TTL cap; name resolution is absolute — a short name that
 exists only through the host resolver's search domains does not

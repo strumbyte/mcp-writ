@@ -218,13 +218,28 @@ mod tests {
         }
     }
 
+    /// The proxy refuses loopback, so a destination needs another address of
+    /// this machine. No packet is sent to find it.
+    fn own_address() -> Option<IpAddr> {
+        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        if probe.connect((Ipv4Addr::new(203, 0, 113, 1), 53)).is_err() {
+            eprintln!("skipped: no route for an IPv4 address");
+            return None;
+        }
+        Some(probe.local_addr().unwrap().ip())
+    }
+
     /// The status line, and with it the byte the destination sent.
     async fn connect(to: &ProxyEndpoint, token: &str, dest: SocketAddr) -> String {
-        let mut stream = TcpStream::connect(to.addr).await.unwrap();
         let head = format!(
             "CONNECT {dest} HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n",
             expected_auth(token)
         );
+        answer(to.addr, &head).await
+    }
+
+    async fn answer(proxy: SocketAddr, head: &str) -> String {
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
         stream.write_all(head.as_bytes()).await.unwrap();
         let mut said = Vec::new();
         stream.read_to_end(&mut said).await.unwrap();
@@ -237,14 +252,9 @@ mod tests {
     /// destination of the other, nor the other process.
     #[tokio::test]
     async fn each_proxy_serves_one_process_by_its_own_rules() {
-        // The proxy refuses loopback, so the destination needs another
-        // address of this machine. No packet is sent to find it.
-        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-        if probe.connect((Ipv4Addr::new(203, 0, 113, 1), 53)).is_err() {
-            eprintln!("skipped: no route for an IPv4 address");
+        let Some(ip) = own_address() else {
             return;
-        }
-        let ip = probe.local_addr().unwrap().ip();
+        };
         let mut dests = Vec::new();
         for _ in 0..2 {
             let listener = TcpListener::bind((ip, 0)).await.unwrap();
@@ -300,6 +310,66 @@ mod tests {
                 "{event} {worker}: {log}"
             );
         }
+    }
+
+    /// A plain `http://` request is judged like a `CONNECT`, and reaches the
+    /// destination without the credential of the proxy.
+    #[tokio::test]
+    async fn a_plain_request_is_judged_and_passed_on() {
+        let Some(ip) = own_address() else {
+            return;
+        };
+        let mut dests = Vec::new();
+        let (heard, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..2 {
+            let listener = TcpListener::bind((ip, 0)).await.unwrap();
+            dests.push(listener.local_addr().unwrap());
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut request = vec![0; 1024];
+                    let mut got = 0;
+                    while !request[..got].ends_with(b"body") {
+                        got += stream.read(&mut request[got..]).await.unwrap();
+                    }
+                    request.truncate(got);
+                    heard.send(String::from_utf8(request).unwrap()).unwrap();
+                    let answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n!";
+                    stream.write_all(answer).await.unwrap();
+                }
+            });
+        }
+        let audit = AuditLogger::to_tracing();
+        let (proxy, runtime) = start(&only_to(ip, dests[0].port()), ctx(&audit, "b")).unwrap();
+        let ask = |target: String, token: String| async move {
+            let head = format!(
+                "POST {target} HTTP/1.1\r\nHost: elsewhere.test\r\nContent-Length: 4\r\n\
+                 Proxy-Authorization: {}\r\n\r\nbody",
+                expected_auth(&token)
+            );
+            answer(proxy.addr, &head).await
+        };
+        let url = |dest: SocketAddr| format!("http://{dest}/x?y");
+        let token = || proxy.token.clone();
+        assert_eq!(ask(url(dests[0]), token()).await, "200!");
+        assert_eq!(ask(url(dests[1]), token()).await, "403");
+        assert_eq!(ask(url(dests[0]), "wrong".into()).await, "407");
+        let encrypted = format!("https://{}/", dests[0]);
+        assert_eq!(ask(encrypted, token()).await, "405");
+        assert_eq!(ask("http://user@a.test/".into(), token()).await, "400");
+
+        let expected = format!(
+            "POST /x?y HTTP/1.1\r\nHost: {}\r\nContent-Length: 4\r\n\
+             Connection: close\r\n\r\nbody",
+            dests[0]
+        );
+        assert_eq!(requests.try_recv().unwrap(), expected);
+        assert!(requests.try_recv().is_err());
+        let stats = runtime.session().stats;
+        assert_eq!(
+            (stats.accepted, stats.denied, stats.rejected_requests),
+            (1, 1, 3)
+        );
     }
 
     /// A proxy that ends by itself is noticed; one that is stopped is not
