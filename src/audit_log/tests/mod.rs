@@ -70,5 +70,6 @@ fn assemble_logger(
             event_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(event_capacity)),
             control_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(CONTROL_QUEUE_CAPACITY)),
         }),
+        worker: None,
     }
 }

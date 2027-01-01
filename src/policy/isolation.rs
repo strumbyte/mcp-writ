@@ -21,6 +21,7 @@ use crate::execution::ExecutionTarget;
 pub(crate) mod carve;
 pub mod launch;
 pub mod legacy;
+pub(crate) mod network;
 pub mod overlap;
 pub mod plan;
 

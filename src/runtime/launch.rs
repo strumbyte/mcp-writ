@@ -256,8 +256,8 @@ impl Launched {
 
 /// Shared sequence — each stage a `PreparedLaunch` method, in order:
 /// `new` (Warden, mechanism selection, spawn options) →
-/// `refuse_unenforceable_linux` (Linux only: refused selection or dead
-/// legacy policy) → `refuse_split` → `resolve_command` → `verify_and_bind` (verify →
+/// `refuse_split` → `refuse_unenforceable_linux` (Linux only: refused
+/// selection or dead legacy policy) → `resolve_command` → `verify_and_bind` (verify →
 /// bind → reverify, minting the spawn pin) → `exec_spelling` (the
 /// fd/staged exec plan and the spawn's exe/argv) → `refuse_workers`
 /// (Windows and macOS) → `spawn` (env
@@ -313,9 +313,9 @@ pub async fn launch(
 ) -> Result<Launched, LaunchError> {
     let component = config.component;
     let mut launch = PreparedLaunch::new(config, audit_logger);
+    launch.refuse_split()?;
     #[cfg(target_os = "linux")]
     launch.refuse_unenforceable_linux()?;
-    launch.refuse_split()?;
     let (argv, resolved_exe) = launch.resolve_command()?;
     launch.warn_of_limits(&resolved_exe);
     let code_identity = launch.verify_and_bind(&argv, &resolved_exe)?;

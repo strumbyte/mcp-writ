@@ -46,17 +46,8 @@ pub(crate) fn processes(
             names.join(", ")
         )));
     }
-    for tool in policy.tools.iter().filter(|t| t.allowed) {
-        let Some(network) = &tool.network else {
-            continue;
-        };
-        if !network.process_allows().is_empty() || network.inbound == Some(true) {
-            return Err(refusal(format!(
-                "tool '{}' allows network access, which this build cannot limit to a tool yet; \
-                 a destination the whole server may use can be allowed in 'runtime'",
-                tool.name
-            )));
-        }
+    if target.substrate != ExecutionSubstrate::Native {
+        refuse_tool_network(policy)?;
     }
     workers.sort_by_key(|worker| !worker.control);
     let bindings: Vec<_> = (0..workers.len())
@@ -95,7 +86,38 @@ fn split_refusal(target: &ExecutionTarget) -> Option<&'static str> {
     }
 }
 
-/// Refuse a policy that this build cannot start on `target`.
+/// The runner in a container does not apply these rules yet.
+fn refuse_tool_network(policy: &Policy) -> Result<(), PolicyError> {
+    for tool in policy.tools.iter().filter(|t| t.allowed) {
+        let Some(network) = &tool.network else {
+            continue;
+        };
+        if !network.process_allows().is_empty() || network.inbound == Some(true) {
+            return Err(refusal(format!(
+                "tool '{}' allows network access, which this build cannot limit to a tool inside a \
+                 container or virtual machine yet; a destination the whole server may use can be \
+                 allowed in 'runtime'",
+                tool.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Why one of `processes` cannot have its network rules on `target`, where
+/// the OS has to keep them.
+pub(crate) fn network_refusal<'a>(
+    processes: impl IntoIterator<Item = (&'a str, &'a Policy)>,
+    target: &ExecutionTarget,
+) -> Option<String> {
+    processes.into_iter().find_map(|(worker, policy)| {
+        let reason = super::network::refusal(policy, target)?;
+        Some(format!("worker '{worker}' {reason}"))
+    })
+}
+
+/// Refuse a policy that this build cannot start on `target`. Without a
+/// sandbox, a policy that [`network_refusal`] names can still start.
 pub fn check_launch(policy: &Policy, target: &ExecutionTarget) -> Result<(), PolicyError> {
     processes(policy, target).map(drop)
 }
@@ -103,6 +125,7 @@ pub fn check_launch(policy: &Policy, target: &ExecutionTarget) -> Result<(), Pol
 /// [`check_launch`] for the runner inside a container, which sees a native
 /// target.
 pub fn check_guest_launch(policy: &Policy) -> Result<(), PolicyError> {
+    refuse_tool_network(policy)?;
     if processes(policy, &ExecutionTarget::native())?.len() > 1 {
         return Err(refusal(
             "this runner cannot run the tools of one server in separate processes",

@@ -84,13 +84,18 @@ impl<'a> PreparedLaunch<'a> {
                 worker.warden.pinned_launch = self.spawn_pin.is_some();
             }
         }
+        let audit = self.fail.audit_logger;
+        let audit = match self.fail.workers.first() {
+            Some(worker) => audit.for_worker(&worker.name),
+            None => audit.clone(),
+        };
         let attempt = super::workers::spawn(
             &self.warden,
             exec,
             &self.spawn_opts,
             self.sandbox_skip_reason,
             self.fail.dry_run,
-            self.fail.audit_logger,
+            &audit,
             &self.fail.session(),
         )
         .await;

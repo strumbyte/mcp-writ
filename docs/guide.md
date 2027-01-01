@@ -3226,7 +3226,7 @@ Each line carries:
 | `outcome` | string | `success` / `failure` / `unknown` (vocabulary below) |
 | `action` | string | `allowed` / `denied` / `observed` / `modified` |
 | `target_server` | string or `null` | MCP server name the event refers to |
-| `worker` | string | Name of the server process the event is about. Present on `worker.*` events only |
+| `worker` | string | Name of the server process the event is about. Present only on `worker.*` events and, for `policy version=4` on the namespaced Linux route, on `sandbox.network_*` events |
 | `target_tool` | string or `null` | Tool name for `tool_call.*` events; the MCP method name for `mcp_message.*` events |
 | `request_id` | string or `null` | The client's own JSON-RPC `id` of the request the event answers — kept verbatim (a string id keeps its quotes, a numeric id stays bare; parse the stored string as a JSON value). Internal request ids are never echoed |
 | `policy_id` / `policy_version` / `policy_hash` | string or `null` | Bound policy identity context |

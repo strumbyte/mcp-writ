@@ -335,7 +335,7 @@ fn another_name_of_a_denied_file_stops_the_launch() {
 }
 
 #[test]
-fn what_is_not_enforced_yet_does_not_start() {
+fn what_cannot_be_enforced_does_not_start() {
     let dir = tempdir();
     let d = dir.path().display().to_string();
     let rules = format!("allow \"{d}/server.sh\"\n");
@@ -348,10 +348,10 @@ fn what_is_not_enforced_yet_does_not_start() {
         let path = policy(dir.path(), rules, server);
         finish(launch(dir.path(), &path, "native", "echo started >&2\n"))
     };
-    let network = r#"tool "t" { network { allow host="a.test" } }"#;
+    let network = r#"tool "t" { network { inbound allow=#true } }"#;
     let (ok, text) = start(&rules, network);
-    assert!(!ok && !text.contains("started"), "{text}");
-    assert!(text.contains("network access"), "{text}");
+    assert!(!ok && !text.lines().any(|l| l == "started"), "{text}");
+    assert!(text.contains("accept connections"), "{text}");
     let (ok, text) = start(&rules, &shared);
     assert!(ok && text.contains("started"), "{text}");
 }

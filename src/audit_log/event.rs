@@ -306,7 +306,8 @@ pub struct AuditEvent {
     pub action: Action,
     pub target_server: Option<String>,
     pub target_tool: Option<String>,
-    /// The process of the server the event is about, on `worker.*` records.
+    /// The process of the server the event is about, on `worker.*` records
+    /// and, with policy version 4, on those of its network filter.
     pub worker: Option<String>,
     /// Raw JSON-RPC `id` of the client request this event answers, when the
     /// event is tied to a specific request. Lets a `tool_call.denied`

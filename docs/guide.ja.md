@@ -1742,7 +1742,7 @@ logging level="info"
 | `outcome` | string | `success` / `failure` / `unknown`（値域は下記） |
 | `action` | string | `allowed` / `denied` / `observed` / `modified` |
 | `target_server` | string または `null` | イベントが参照する MCP サーバー名 |
-| `worker` | string | イベントが対象とするサーバープロセスの名前。`worker.*` イベントにだけ付く |
+| `worker` | string | イベントが対象とするサーバープロセスの名前。`worker.*` イベントと、`policy version=4` を Linux の namespaced 経路で動かしたときの `sandbox.network_*` イベントにだけ付く |
 | `target_tool` | string または `null` | `tool_call.*` イベントではツール名、`mcp_message.*` イベントでは MCP メソッド名 |
 | `request_id` | string または `null` | イベントが応答する要求のクライアント側 JSON-RPC `id` — そのまま保持される（文字列 id は引用符付き、数値 id は裸のまま。格納された文字列を JSON 値としてパースすること）。内部の request id は echo されない |
 | `policy_id` / `policy_version` / `policy_hash` | string または `null` | バインド済みポリシーの識別コンテキスト |

@@ -24,6 +24,7 @@
 //!   bounding     whether this capability can still be gained (Linux)
 //!   bind, connect
 //!                an abstract UNIX socket (Linux)
+//!   dial         connect to this address and port, and read a byte from there
 //!   pid          the ID of this process
 //!   exit         end at once
 
@@ -96,10 +97,21 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
         ),
         "load" => load(&place.join("program.exe")),
         "kill" => reach(value.parse().expect("a process ID")),
+        "dial" => said(dial(value)),
         "pid" => std::process::id().to_string(),
         "exit" => std::process::exit(3),
         _ => "ok".into(),
     }
+}
+
+/// A connection alone proves nothing: a proxy may take it and then end it.
+fn dial(address: &str) -> std::io::Result<()> {
+    use std::io::Read;
+    let address = address.parse().expect("an address and a port");
+    let limit = std::time::Duration::from_secs(3);
+    let mut stream = std::net::TcpStream::connect_timeout(&address, limit)?;
+    stream.set_read_timeout(Some(limit))?;
+    stream.read_exact(&mut [0])
 }
 
 #[cfg(windows)]
