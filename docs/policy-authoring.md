@@ -589,8 +589,8 @@ How narrow the limit can be depends on the mechanism:
 | Mechanism | Destinations a worker can be limited to | `inbound allow=#true` on a tool |
 |---|---|---|
 | Linux namespaced | host names, IP addresses, CIDR ranges and ports, TCP and UDP | refused |
-| Linux native | TCP ports only (`allow host="*" port=443`) | refused |
-| macOS | TCP ports of this machine (`allow host="localhost" port=8080`); no others yet | only with every destination allowed and no `deny` |
+| Linux native | TCP ports only (`allow host="*" port=443`), with no `deny` beside them | refused |
+| macOS | TCP ports of this machine (`allow host="localhost" port=8080`), with no `deny` for a loopback address; no others yet | only with every destination allowed and no `deny` |
 | Windows AppContainer | none: every destination or nothing | only with every destination allowed and no `deny` |
 | Windows PSEC | IPv4 addresses, on every TCP port | refused |
 

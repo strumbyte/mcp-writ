@@ -119,6 +119,7 @@ function Get-WiJson([string]$Path) {
 # Two IPv4 peers that send something first, each checked from here, so
 # that a dead peer is not taken for a fault of the sandbox. This
 # computer's own addresses do not do: a container reaches none of them.
+# The limits are those of the test server (`dial` in worker_server.rs).
 function Get-WiPeers {
     $wiNamed = $env:MCP_WRIT_TEST_PEERS
     $wiCandidates = if ($wiNamed) { $wiNamed -split ',' } else { 'github.com:22', 'ssh.github.com:443', 'altssh.gitlab.com:443' }
@@ -128,8 +129,8 @@ function Get-WiPeers {
         try {
             $wiName, $wiPort = $wiCandidate.Trim() -split ':'
             $wiIp = [Net.Dns]::GetHostAddresses($wiName) | Where-Object AddressFamily -eq 'InterNetwork' | Select-Object -First 1
-            if (-not $wiClient.ConnectAsync($wiIp, [int]$wiPort).Wait(5000)) { throw 'no connection within 5 seconds' }
-            $wiClient.ReceiveTimeout = 5000
+            if (-not $wiClient.ConnectAsync($wiIp, [int]$wiPort).Wait(3000)) { throw 'no connection within 3 seconds' }
+            $wiClient.ReceiveTimeout = 3000
             if ($wiClient.GetStream().ReadByte() -lt 0) { throw 'closed without sending anything' }
             if (-not $wiFound.Contains("$wiIp")) { $wiFound["$wiIp"] = "${wiIp}:$wiPort" }
         } catch { Write-Warning "peer ${wiCandidate}: $_" } finally { $wiClient.Dispose() }

@@ -302,8 +302,9 @@ The script also needs two IPv4 peers outside the computer, for
 computer's own addresses, allowed or not. By default it takes two that answer
 of `github.com:22`, `ssh.github.com:443` and `altssh.gitlab.com:443`, which
 send a line first. It reads one byte and sends nothing. Others can be named
-with `MCP_WRIT_TEST_PEERS=<IPv4:port>,<IPv4:port>`. With fewer than two the
-result is `environment-unavailable`; `result.json` records the `peers`. On
+with `MCP_WRIT_TEST_PEERS=<IPv4:port>,<IPv4:port>`: two different addresses,
+each of which sends at least one byte before it receives any. With fewer than
+two the result is `environment-unavailable`; `result.json` records the `peers`. On
 2027-01-01 the script ran this way on the same machine: 34 of 34 tests passed,
 and each process connected only to where its own tool may.
 

@@ -1,7 +1,9 @@
 //! Which network rules of one process a mechanism can keep.
 
 use crate::execution::{ExecutionSubstrate, ExecutionTarget, TargetOs, WindowsNativeMechanism};
-use crate::policy::{EgressDest, EgressProto, EgressRule, Policy};
+use crate::policy::{
+    EgressDest, EgressProto, EgressRule, OutboundPolicy, Policy, host, host_covered_by_deny,
+};
 
 /// Why the process of `worker`, a policy made by [`super::launch::processes`]
 /// or [`super::plan::plan_policy`], cannot have its network rules on `target`,
@@ -53,6 +55,9 @@ pub(crate) fn refusal(worker: &Policy, target: &ExecutionTarget) -> Option<Strin
             ),
             (false, true) => {
                 let rules = outbound.egress_rules();
+                if let Some(reason) = local_port_denied(outbound, &rules) {
+                    return Some(reason);
+                }
                 let beyond = rules.iter().find(|r| r.allow && !is_local_port(r))?;
                 Some(format!(
                     "cannot be limited to '{}' on macOS by this build yet; only a port of this \
@@ -71,6 +76,30 @@ fn no_listener(mechanism: &str) -> String {
         "cannot be allowed to accept connections with {mechanism}; remove 'inbound allow=#true', \
          or keep it in a 'when environment=\"…\"' block for other systems"
     )
+}
+
+/// `sandbox-exec` opens a port on all loopback addresses or on none, so a
+/// `deny` for one of them, or for the name, would be lost.
+fn local_port_denied(outbound: &OutboundPolicy, rules: &[EgressRule]) -> Option<String> {
+    let allow = rules
+        .iter()
+        .find(|r| r.allow && matches!(r.dest, EgressDest::Host(_)) && is_local_port(r))?;
+    let denied = outbound.ip_layer_denies();
+    let by_address = denied.iter().find(|deny| {
+        ["127.0.0.0/8", "::1/128"]
+            .iter()
+            .any(|local| host::cidr_intersects(deny, local))
+    });
+    let by_name = || {
+        let names = &mut outbound.denied_hosts.iter();
+        names.find(|deny| host_covered_by_deny("localhost", deny))
+    };
+    let deny = by_address.or_else(by_name)?;
+    Some(format!(
+        "cannot be kept from '{deny}' on macOS while it may connect to '{}', which opens the port \
+         on all loopback addresses; remove the 'deny' or the 'allow'",
+        allow.describe()
+    ))
 }
 
 /// What `sandbox-exec` can allow by itself.

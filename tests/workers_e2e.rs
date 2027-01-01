@@ -1293,6 +1293,36 @@ fn a_network_rule_that_cannot_be_kept_stops_the_launch() {
     }
 }
 
+/// A `deny` that the mechanism would lose stops the launch.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_deny_beside_an_open_port_is_kept_or_stops_the_launch() {
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = peer.local_addr().unwrap();
+    let setup = Setup::new(&format!(
+        r#"workers "split" control="a"
+    tool "a" {{ filesystem {{ allow "DIR/a" mode="write" argument=#false }} }}
+    tool "b" {{ network {{ allow host="*" port={} argument=#false; deny cidr="127.0.0.0/8" }} }}"#,
+        address.port()
+    ));
+    let mut session = setup.start("native", &["mark"]);
+    assert!(session.handshake().is_none());
+    let end = session.finish();
+    assert!(!end.success);
+    assert!(end.stderr.contains("127.0.0.0/8"), "{}", end.stderr);
+    assert!(!setup.root.join("a/started").exists());
+
+    if setup.mechanisms_of(&["namespaced"]).is_empty() {
+        return;
+    }
+    let mut session = setup.start("namespaced", &[]);
+    session.handshake().unwrap();
+    let (_, said) = session.call("b", &dial(address));
+    assert_ne!(said, "ok");
+    let end = session.finish();
+    assert!(end.success, "{}", end.stderr);
+}
+
 /// Two tools may connect anywhere and only one of them may accept
 /// connections. Where a mechanism cannot keep the two apart, none of the
 /// processes starts. One process for all tools may do both.

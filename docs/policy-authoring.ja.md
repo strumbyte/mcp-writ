@@ -489,8 +489,8 @@ server "files" {
 | 方式 | ワーカーごとに限れる宛先 | ツールの `inbound allow=#true` |
 |---|---|---|
 | Linux namespaced | ホスト名、IP アドレス、CIDR、ポート（TCP と UDP） | 拒否 |
-| Linux native | TCP のポートだけ（`allow host="*" port=443`） | 拒否 |
-| macOS | このマシンの TCP ポート（`allow host="localhost" port=8080`）。ほかの宛先には、まだ限れない | 全宛先を許し、`deny` がない場合だけ |
+| Linux native | TCP のポートだけ（`allow host="*" port=443`）。一緒に `deny` は書けない | 拒否 |
+| macOS | このマシンの TCP ポート（`allow host="localhost" port=8080`）。一緒にループバックアドレスの `deny` は書けない。ほかの宛先には、まだ限れない | 全宛先を許し、`deny` がない場合だけ |
 | Windows AppContainer | 限れない。全部か、なしか | 全宛先を許し、`deny` がない場合だけ |
 | Windows PSEC | IPv4 アドレス（TCP の全ポート） | 拒否 |
 

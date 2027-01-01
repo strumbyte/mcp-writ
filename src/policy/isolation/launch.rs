@@ -125,7 +125,9 @@ pub fn check_launch(policy: &Policy, target: &ExecutionTarget) -> Result<(), Pol
 /// [`check_launch`] for the runner inside a container, which sees a native
 /// target.
 pub fn check_guest_launch(policy: &Policy) -> Result<(), PolicyError> {
-    refuse_tool_network(policy)?;
+    if policy.uses_isolation() {
+        refuse_tool_network(policy)?;
+    }
     if processes(policy, &ExecutionTarget::native())?.len() > 1 {
         return Err(refusal(
             "this runner cannot run the tools of one server in separate processes",
