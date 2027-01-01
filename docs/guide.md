@@ -835,7 +835,7 @@ mcp-writ generate-policy [OPTIONS] -- <mcp-server-command> [args...]
 |--------|-------|---------|-------------|
 | `--binary <path>` | `-b` | *(command[0])* | Path to binary to inspect (defaults to first element of command). Used only when the server is a native binary; for a script it is ignored with a warning |
 | `--output <path>` | `-o` | *(stdout)* | Write generated policy to file |
-| `--policy-version <2\|3>` | | `2` | `policy version=` the draft declares — `3` emits a draft the v3 grammar accepts directly, so `check` reports `migration: null` for it |
+| `--policy-version <2\|3\|4>` | | `2` | `policy version=` the draft declares. `3` and `4` emit a draft the grammar of that version accepts directly, so `check` reports `migration: null` for it. With `4`, tools with different permissions run in separate processes (see [policy authoring](policy-authoring.md#policy-version4--per-worker-permissions-early)) |
 | `--verbose` | `-v` | off | Increase log verbosity |
 | `--live-discovery` | | off | Execute the MCP server inside the Warden sandbox (restricted environment, deny-all egress, private TMPDIR) to discover tools (not the default) |
 | `--unsafe-unsandboxed-discovery` | | off | Live discovery without the OS sandbox, in the ambient environment — the explicit downgrade |

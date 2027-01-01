@@ -204,6 +204,61 @@ async fn v3_policy_self_test_still_spawns() {
     );
 }
 
+/// The tools of a version 4 draft run in separate processes. The self-test
+/// starts one, and must come to the same answers.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_version_4_draft_can_be_self_tested() {
+    if !common::native_boundary_or_skip() {
+        return;
+    }
+    let Some(server) = compile_open_path_server() else {
+        common::skip_e2e_test("the open-path fixture could not be built");
+        return;
+    };
+    let command = [server.to_string_lossy().into_owned()];
+    let draft = r##"
+policy version=4
+runtime {
+    filesystem {
+        secret-overlay #true
+        allow "/usr/**" mode="exec"
+    }
+}
+defaults {
+    syscalls {
+        allow "read" "write" "openat" "execve" "exit_group" "mmap" "brk" "close"
+    }
+}
+logging level="info" fail_closed=#false
+server "auto-generated" {
+    workers "split"
+    tool "read_file" args_schema="{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}"
+    tool "run_command" side_effect="execute" { process { allow } }
+    tool "evil" deny=#true
+}
+"##;
+    let report = run_self_test(draft, &command, Duration::from_secs(8))
+        .await
+        .expect("a version 4 draft must be accepted");
+    let stderr = report.format_stderr();
+    assert_eq!(
+        report.auditor,
+        mcp_writ::legislator::self_test::AuditorVerdict::Pass,
+        "{stderr}"
+    );
+    for name in ["secret-path", "runtime-path"] {
+        assert!(
+            report
+                .auditor_probes
+                .iter()
+                .any(|p| p.name == name && p.passed),
+            "{name}: {stderr}"
+        );
+    }
+    assert_eq!(report.warden, WardenVerdict::Pass, "{stderr}");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_auditor_and_warden_are_independent() {

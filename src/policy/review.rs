@@ -533,9 +533,8 @@ impl MarkerKind {
                  the source"
             }
             Self::ToolPaths => {
-                "the tool takes paths, but which data it may use cannot be \
-                 inferred — every call to it is denied until it has an `allow` \
-                 of its own"
+                "the tool uses files, but which ones it may use cannot be \
+                 inferred — it gets none until it has an `allow` of its own"
             }
             Self::Custom => {
                 "a marker matching no known generator kind — a hand-written \
@@ -628,7 +627,8 @@ impl MarkerKind {
             Self::NetworkOutbound => {
                 "declare each needed destination explicitly, e.g. \
                  network { allow host=\"<ip-or-name>\" proto=\"tcp\" \
-                 port=<port> } (guide §5, defaults.network)"
+                 port=<port> } — in version 4 inside the tool that needs it, \
+                 before that in `defaults` (guide §5, defaults.network)"
             }
             Self::Datagram => {
                 "if the workload needs UDP, declare proto=\"udp\" \
@@ -660,8 +660,10 @@ impl MarkerKind {
             }
             Self::ToolPaths => {
                 "add `filesystem { allow \"/data/**\" mode=\"read\" }` inside \
-                 the tool, with the paths it may use; on macOS and Windows add \
-                 them to `defaults.filesystem` too. For a tool that turns out \
+                 the tool, with the paths it may use; before version 4, on \
+                 macOS and Windows add them to `defaults.filesystem` too. In \
+                 version 4, `argument=\"name\"` limits a path to one argument \
+                 and `argument=#false` is for files no caller names. For a tool that turns out \
                  to take no path, add `filesystem { require-path #false }` \
                  instead (policy-authoring, \"Tools with no path argument\")"
             }

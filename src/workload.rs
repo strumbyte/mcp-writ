@@ -1567,6 +1567,16 @@ pub(crate) fn delegating_launcher(argv0: &str) -> Option<(DelegatingLauncher, St
 /// Why the server that `argv0`, resolved to `exe`, starts would not run where
 /// child processes are refused, if the name shows it.
 pub(crate) fn needs_child_processes(argv0: &str, exe: &Path) -> Option<String> {
+    let reason = starts_server_as_child(argv0, exe)?;
+    Some(format!(
+        "{reason}, and this policy does not allow child processes: launch the server program \
+         directly, or declare 'runtime {{ process {{ allow }} }}'"
+    ))
+}
+
+/// How the name of the program shows that it starts the server as another
+/// process.
+pub(crate) fn starts_server_as_child(argv0: &str, exe: &Path) -> Option<String> {
     let launcher = [argv0, &exe.to_string_lossy()]
         .into_iter()
         .filter_map(delegating_launcher)
@@ -1577,7 +1587,7 @@ pub(crate) fn needs_child_processes(argv0: &str, exe: &Path) -> Option<String> {
             _ => true,
         })
         .map(|(_, stem)| format!("'{stem}' usually starts the server as another process"));
-    let reason = launcher.or_else(|| {
+    launcher.or_else(|| {
         // On Windows the Python of a venv only starts the one it was made
         // from.
         let venv = cfg!(windows)
@@ -1593,11 +1603,7 @@ pub(crate) fn needs_child_processes(argv0: &str, exe: &Path) -> Option<String> {
                 exe.display()
             )
         })
-    })?;
-    Some(format!(
-        "{reason}, and this policy does not allow child processes: launch the server program \
-         directly, or declare 'runtime {{ process {{ allow }} }}'"
-    ))
+    })
 }
 
 /// The content of `path`'s shebang line without the `#!` prefix
