@@ -37,7 +37,7 @@ fail closed on a shortfall rather than guessing.
 | `hyperv` | Windows x86-64 | Windows-mode dockerd (`OSType=windows`) + `vmcompute`/`hns` | interactive session | docker access | ≥ 40 GiB on run/TEMP drives |
 | `windows-sandbox` | Windows x86-64 | `Containers-DisposableClientVM` feature + Store `wsb` CLI | required | non-elevated measured | ≥ 40 GiB on run/TEMP drives |
 | `wslc` | Windows x86-64 | WSL product ≥ 2.9.3 (per-user session VM) | required (sessions are per-user) | non-elevated measured | ≥ 40 GiB on the `MCP_WRIT_WSLC_*` write drives + ≥ 2 GiB under `%LOCALAPPDATA%` |
-| `windows-isolation` | Windows x86-64 retail | none — native OS mechanisms | required (Session ≠ 0) | non-elevated measured; elevation recorded | ≥ 40 GiB on run/TEMP drives |
+| `windows-isolation` | Windows x86-64 retail | none — native OS mechanisms; internet, or two peers in `MCP_WRIT_TEST_PEERS` | required (Session ≠ 0) | non-elevated measured; elevation recorded | ≥ 40 GiB on run/TEMP drives |
 
 Admin rights are *recorded*, never required: every measured leg ran
 non-elevated, and a runner running elevated is not a defect — but a job
@@ -163,7 +163,7 @@ scripts/validate-apple-container.sh # macOS arm64 + container system
 scripts/validate-hyperv.ps1         # Windows + OSType=windows dockerd
 scripts/validate-windows-sandbox.ps1 -Vm
 scripts/validate-wslc.ps1           # Windows x86-64 interactive + WSL >= 2.9.3 + wslc
-scripts/validate-windows-isolation.ps1  # Windows x86-64 interactive retail host
+scripts/validate-windows-isolation.ps1  # Windows x86-64 interactive retail host + internet
 ```
 
 A failed run still leaves `result.json` (with `error`) and whatever
