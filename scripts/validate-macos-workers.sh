@@ -2,9 +2,11 @@
 # Whether `policy version=4` holds on this Mac: that the processes of a
 # `workers "split"` server stay apart, that a server without the permission
 # starts no child process, and that a denied part of an allowed folder stays
-# closed, and that each process connects only to where its tools may. Also, that a
-# server of an older version sees no other process. CI has no macOS runner for
-# it. Run on a Mac with rustc and cargo, connected to a network:
+# closed, and that each process connects only to where its tools may, also in
+# programs that know no proxy. Also, that a server of an older version sees no
+# other process. CI has no macOS runner for it. Run on a Mac with rustc and
+# cargo, connected to a network. Node.js and Python, if they are on the PATH and
+# not those of macOS, are tried too:
 #
 #   scripts/validate-macos-workers.sh
 #
@@ -22,6 +24,8 @@ network=(
     a_process_with_a_proxy_still_reaches_the_ports_of_this_machine_it_may
     a_deny_for_this_machine_is_not_lost_beside_its_port
     a_private_address_is_reached_only_where_a_rule_names_it
+    a_program_started_by_a_shell_connects_only_to_where_its_tool_may
+    servers_that_know_no_proxy_connect_only_to_where_they_may
 )
 older="an_older_version_sees_no_other_process_and_copies_no_folder"
 
@@ -78,6 +82,8 @@ judge "no child processes" "$child_ban" >>"$record" || failed_all=1
 judge "a denied part of an allowed folder" "$partial_deny" >>"$record" || failed_all=1
 judge "destinations of each process" "${network[@]}" >>"$record" || failed_all=1
 judge "versions 1 to 3" "$older" >>"$record" || failed_all=1
+# Which of the programs on this Mac were tried.
+grep -E '^RECORD: (node|like npx|python3)[^:]*: ' "$log" >>"$record"
 
 echo
 cat "$record"

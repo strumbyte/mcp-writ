@@ -26,6 +26,9 @@ pub(crate) struct ConnectProxyRuntime {
     stopped: bool,
     lost: AtomicBool,
     stats: Arc<ProxyStats>,
+    /// Loaded into the process, which needs its file for as long as it runs.
+    #[cfg(target_os = "macos")]
+    pub(crate) library: Option<super::library::Library>,
 }
 
 /// Starts the proxy for a process that gets the rules of `policy`. Needs a
@@ -88,6 +91,8 @@ pub(crate) fn start(
             stopped: false,
             lost: AtomicBool::new(false),
             stats,
+            #[cfg(target_os = "macos")]
+            library: None,
         },
     ))
 }
@@ -504,6 +509,109 @@ mod tests {
             for reader in readers {
                 reader.await.unwrap();
             }
+        }
+    }
+
+    /// The library for programs that know nothing of proxies, tried where
+    /// tests run: names and addresses go to the proxy, and a program that
+    /// must not wait gets no answer of the proxy to read.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_program_that_knows_no_proxy_is_taken_to_it() {
+        let Some(ip) = own_address() else {
+            return;
+        };
+        let mut ports = Vec::new();
+        for at in [ip, ip, Ipv4Addr::LOCALHOST.into()] {
+            let listener = TcpListener::bind((at, 0)).await.unwrap();
+            ports.push(listener.local_addr().unwrap().port());
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = stream.write_all(b"!").await;
+                }
+            });
+        }
+        let dir = crate::testutil::real_tempdir().unwrap();
+        let library = super::super::library::build_for_tests(dir.path());
+
+        let path = dir.path().join("audit.jsonl");
+        let audit = AuditLogger::to_file(&path).unwrap();
+        let mut policy = only_to(ip, ports[0]);
+        policy.network.outbound.egress_rules.push(EgressRule {
+            allow: true,
+            dest: EgressDest::Host("a.invalid".into()),
+            proto: EgressProto::Tcp,
+            port: Some(443),
+        });
+        let (proxy, runtime) = start(&policy, ctx(&audit, "b")).unwrap();
+        // With a time limit, Python does not let `connect` wait.
+        let script = r#"
+import socket, sys
+for host, port in zip(sys.argv[1::2], sys.argv[2::2]):
+    for limit in (None, 30):
+        try:
+            with socket.create_connection((host, int(port)), limit) as s:
+                print(s.recv(9).decode() or "end")
+        except OSError as e:
+            print(type(e).__name__)
+for host, service, flags in [
+    ("localhost", 443, socket.AI_NUMERICHOST),
+    ("a.invalid", 443, socket.AI_NUMERICHOST),
+    ("localhost", "http", socket.AI_NUMERICSERV),
+    ("a.invalid", "http", socket.AI_NUMERICSERV),
+    ("a.invalid", "443", socket.AI_NUMERICSERV | socket.AI_CANONNAME),
+]:
+    try:
+        found = socket.getaddrinfo(host, service, type=socket.SOCK_STREAM, flags=flags)
+        print(len(found), found[0][3] != "", found[0][4][1])
+    except OSError as e:
+        print(type(e).__name__)
+"#;
+        let mut program = tokio::process::Command::new("python3");
+        program.args(["-I", "-c", script]);
+        for (host, port) in [
+            (ip.to_string().as_str(), ports[0]),
+            (ip.to_string().as_str(), ports[1]),
+            ("A.invalid.", 443),
+            ("b.invalid", 443),
+            ("localhost", ports[2]),
+        ] {
+            program.args([host, &port.to_string()]);
+        }
+        apply_worker_proxy_env(&mut program, &proxy, false);
+        program.env("LD_PRELOAD", &library);
+        let Ok(said) = program.output().await else {
+            crate::testutil::skip_unless_required("python3 is needed");
+            return;
+        };
+        let said = String::from_utf8(said.stdout).unwrap();
+        let said: Vec<_> = said.lines().collect();
+        assert_eq!(
+            said,
+            [
+                "!",
+                "!",
+                "PermissionError",
+                "ConnectionResetError",
+                "ConnectionRefusedError",
+                "ConnectionResetError",
+                "PermissionError",
+                "ConnectionResetError",
+                "!",
+                "!",
+                "gaierror",
+                "gaierror",
+                "gaierror",
+                "gaierror",
+                "1 True 443",
+            ]
+        );
+        // The connection to this machine did not come to the proxy.
+        assert_eq!(runtime.session().stats.accepted, 2);
+        audit.shutdown().await.unwrap();
+        let log = std::fs::read_to_string(&path).unwrap();
+        for name in ["a.invalid", "b.invalid"] {
+            assert_eq!(log.lines().filter(|l| l.contains(name)).count(), 2, "{log}");
         }
     }
 

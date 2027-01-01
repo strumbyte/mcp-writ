@@ -35,6 +35,9 @@ struct Setup {
     root: PathBuf,
     policy: PathBuf,
     server: PathBuf,
+    /// What runs the server, if that is a script.
+    #[cfg(target_os = "macos")]
+    interpreter: Option<PathBuf>,
     #[cfg(windows)]
     inherited: Vec<String>,
     _dir: tempfile::TempDir,
@@ -121,6 +124,11 @@ fn record(text: &str) {
 
 impl Setup {
     fn new(server: &str) -> Self {
+        Self::with_server(server, install_server)
+    }
+
+    /// `install` puts the server into the folder that it gets.
+    fn with_server(server: &str, install: impl FnOnce(&Path) -> PathBuf) -> Self {
         let mut dir = tempfile::Builder::new();
         dir.prefix("writ-workers-");
         // Outside `/tmp` and `/run`, which the namespaced route covers.
@@ -135,7 +143,7 @@ impl Setup {
             std::fs::write(root.join(name).join("file"), name).unwrap();
         }
         std::fs::write(root.join("b/secret"), "secret").unwrap();
-        let program = install_server(&root);
+        let program = install(&root);
         let text = format!(
             "policy version=4\nlogging fail_closed=#false\n{}\nserver \"s\" {{\n{}\n}}\n",
             base_policy(&program),
@@ -148,6 +156,8 @@ impl Setup {
             root,
             policy,
             server: program,
+            #[cfg(target_os = "macos")]
+            interpreter: None,
             #[cfg(windows)]
             inherited: Vec::new(),
             _dir: dir,
@@ -175,8 +185,15 @@ impl Setup {
             .args(options)
             .arg("--policy")
             .arg(&self.policy)
-            .arg("--")
-            .arg(&self.server)
+            .arg("--");
+        #[cfg(target_os = "macos")]
+        {
+            let mut path = vec![self.root.clone()];
+            path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+            cmd.env("PATH", std::env::join_paths(path).unwrap());
+            cmd.args(&self.interpreter);
+        }
+        cmd.arg(&self.server)
             .arg(&self.root)
             .args(server)
             .current_dir(&self.root)
@@ -1142,6 +1159,17 @@ fn each_process_connects_only_to_where_its_tool_may() {
                 let sent = dial(to).replace("dial", "datagram");
                 assert_eq!(session.call(tool, &sent).1, "PermissionError", "{tool}");
             }
+            // A program that knows no proxy is taken to the one of its process.
+            for (tool, port, expected) in [
+                ("a", first, "PermissionError"),
+                ("b", first, "ok"),
+                ("b", second, "PermissionError"),
+                ("c", first, "PermissionError"),
+                ("c", second, "ok"),
+            ] {
+                let plain = dial(SocketAddr::new(ip, port)).replace("dial", "dial_plain");
+                assert_eq!(session.call(tool, &plain).1, expected, "{tool} {port}");
+            }
         }
         let end = session.finish();
         assert!(end.success, "{mechanism}: {}", end.stderr);
@@ -1170,7 +1198,7 @@ fn each_process_connects_only_to_where_its_tool_may() {
             }
         }
         if *mechanism == "sandbox-exec" {
-            let numbers = r#""connect_proxy":{"proxy_lost":false,"stats":{"accepted":1,"#;
+            let numbers = r#""connect_proxy":{"proxy_lost":false,"stats":{"accepted":2,"#;
             assert_eq!(end.report.matches(numbers).count(), 2, "{}", end.report);
         }
     }
@@ -1208,6 +1236,8 @@ fn one_process_for_all_tools_connects_only_to_where_they_may() {
             ("dial", closed, "status 403"),
             ("dial_past", open, "PermissionError"),
             ("dial_past", closed, "PermissionError"),
+            ("dial_plain", open, "ok"),
+            ("dial_plain", closed, "PermissionError"),
             ("datagram", to, "PermissionError"),
         ] {
             let (_, said) = session.call("a", &dial(address).replace("dial", op));
@@ -1216,6 +1246,216 @@ fn one_process_for_all_tools_connects_only_to_where_they_may() {
         let end = session.finish();
         assert!(end.success, "{}", end.stderr);
         assert_eq!(end.statuses().len(), 1, "{}", end.report);
+    }
+}
+
+/// So does a program that a shell or a script starts, although macOS takes the
+/// library away from both.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_program_started_by_a_shell_connects_only_to_where_its_tool_may() {
+    use std::net::SocketAddr;
+    let Some(probe) = outer_socket() else {
+        return common::skip_e2e_test("no route for an IPv4 address");
+    };
+    let ip = probe.local_addr().unwrap().ip();
+    let [open, closed] = [(); 2].map(|()| SocketAddr::new(ip, answering_port(ip)));
+    let setup = Setup::new(&format!(
+        r#"workers "split" control="a"
+    tool "a" {{}}
+    tool "b" {{
+        process {{ allow }}
+        network {{ allow host="{ip}" port={} argument=#false }}
+    }}"#,
+        open.port()
+    ));
+    let mut session = setup.start(MECHANISMS.1[0], &[]);
+    session.handshake().unwrap();
+    for way in ["shell", "part", "found", "script"] {
+        for (address, expected) in [(open, "ok"), (closed, "PermissionError")] {
+            let asked = dial(format!("{way} {address}")).replace("dial", "dial_by");
+            assert_eq!(session.call("b", &asked).1, expected, "{way} {address}");
+        }
+    }
+    let end = session.finish();
+    assert!(end.success, "{}", end.stderr);
+}
+
+/// Answers a call with whether it could connect, as `net.connect` does it.
+#[cfg(target_os = "macos")]
+const IN_NODE: &str = r#"#!/usr/bin/env node
+const said = (id, result) => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+require("readline").createInterface({ input: process.stdin }).on("line", line => {
+    const { id, method, params } = JSON.parse(line);
+    if (method === "initialize") {
+        said(id, {
+            protocolVersion: params.protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: { name: "node", version: "1" },
+        });
+    } else if (method === "tools/list") {
+        const inputSchema = { type: "object", properties: { hex: { type: "string" } } };
+        said(id, { tools: [{ name: "b", description: "Connects.", inputSchema }] });
+    } else if (method === "tools/call") {
+        const [host, port] = Buffer.from(params.arguments.hex, "hex").toString().split(" ");
+        let text = "refused";
+        const socket = require("net").connect(Number(port), host);
+        socket.on("data", () => { text = "ok"; socket.destroy(); });
+        socket.on("error", () => {});
+        socket.on("close", () => {
+            said(id, { content: [{ type: "text", text: `${process.pid} ${text}` }] });
+        });
+    }
+});
+"#;
+
+/// Starts the server beside it as `npx` does.
+#[cfg(target_os = "macos")]
+const LIKE_NPX: &str = r#"
+const { dirname, basename } = require("path");
+const env = { ...process.env, PATH: dirname(__filename) + "/bin:" + process.env.PATH };
+const name = basename(__filename, ".js");
+const server = require("child_process").spawn("sh", ["-c", name], { stdio: "inherit", env });
+server.on("exit", code => process.exit(code ?? 1));
+"#;
+
+#[cfg(target_os = "macos")]
+const IN_PYTHON: &str = r#"
+import json, os, socket, sys
+def said(id, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": id, "result": result}), flush=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    id, method = message.get("id"), message["method"]
+    if method == "initialize":
+        said(id, {"protocolVersion": message["params"]["protocolVersion"],
+                  "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "python", "version": "1"}})
+    elif method == "tools/list":
+        schema = {"type": "object", "properties": {"hex": {"type": "string"}}}
+        said(id, {"tools": [{"name": "b", "description": "Connects.", "inputSchema": schema}]})
+    elif method == "tools/call":
+        host, port = bytes.fromhex(message["params"]["arguments"]["hex"]).decode().split(" ")
+        try:
+            with socket.create_connection((host, int(port)), 5) as s:
+                text = "ok" if s.recv(1) else "refused"
+        except OSError:
+            text = "refused"
+        said(id, {"content": [{"type": "text", "text": f"{os.getpid()} {text}"}]})
+"#;
+
+/// The Python that `/usr/bin/python3` starts.
+#[cfg(target_os = "macos")]
+const REAL_PYTHON: &str = "/Library/Developer/CommandLineTools/usr/bin/python3";
+
+/// Whether the system loads a library into `program`, without mcp-writ.
+#[cfg(target_os = "macos")]
+fn takes_a_library(program: &str) -> bool {
+    let dir = common::real_tempdir();
+    let library = dir.path().join("probe.dylib");
+    std::fs::write(dir.path().join("probe.rs"), "").unwrap();
+    let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--crate-type=cdylib", "-o"])
+        .args([&library, &dir.path().join("probe.rs")])
+        .output()
+        .expect("run rustc");
+    assert!(built.status.success(), "{built:?}");
+    let output = Command::new(program)
+        .args(["-c", "pass"])
+        .env("DYLD_INSERT_LIBRARIES", &library)
+        .env("DYLD_PRINT_LIBRARIES", "1")
+        .output()
+        .unwrap();
+    let loaded = String::from_utf8_lossy(&output.stderr).contains("probe.dylib");
+    output.status.success() && loaded
+}
+
+/// The same for servers in Node.js and Python, with the functions of theirs
+/// that read no proxy settings.
+#[cfg(target_os = "macos")]
+#[test]
+fn servers_that_know_no_proxy_connect_only_to_where_they_may() {
+    let Some(probe) = outer_socket() else {
+        return common::skip_e2e_test("no route for an IPv4 address");
+    };
+    let ip = probe.local_addr().unwrap().ip();
+    let [open, closed] = [(); 2].map(|()| answering_port(ip));
+    let in_a_shell = LIKE_NPX.replace("\"-c\", name", "\"-c\", \"cd . && \" + name");
+    assert_ne!(in_a_shell, LIKE_NPX);
+    let of_macos = Path::new("/usr/bin/python3");
+    for (what, interpreter, text) in [
+        ("node", "node", IN_NODE),
+        ("like npx", "node", LIKE_NPX),
+        ("like npx with two commands", "node", &in_a_shell),
+        ("python3", "python3", IN_PYTHON),
+        ("python3 of macOS", "", IN_PYTHON),
+    ] {
+        let found = if interpreter.is_empty() {
+            // What is there only starts this one.
+            let real = Path::new(REAL_PYTHON);
+            real.exists().then(|| of_macos.to_path_buf())
+        } else {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|folder| folder.join(interpreter))
+                .find(|path| path.is_file())
+                .filter(|path| !path.starts_with("/usr/bin"))
+        };
+        let Some(interpreter) = found else {
+            record(&format!("{what}: not tried, because it is not installed"));
+            continue;
+        };
+        let tool = format!(
+            r#"tool "b" {{
+        process {{ allow }}
+        network {{ allow host="{ip}" port={open} argument=#false }}
+    }}"#
+        );
+        let mut setup = Setup::with_server(&tool, |root| {
+            use std::os::unix::fs::PermissionsExt as _;
+            let name = format!("w{}", uuid::Uuid::new_v4().simple());
+            let code = root.join("code");
+            std::fs::create_dir_all(code.join("bin")).unwrap();
+            let behind = code.join("bin").join(&name);
+            std::fs::write(&behind, IN_NODE).unwrap();
+            std::fs::set_permissions(&behind, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let server = code.join(name + ".js");
+            std::fs::write(&server, text).unwrap();
+            server
+        });
+        let policy = std::fs::read_to_string(&setup.policy).unwrap();
+        let code = setup.root.join("code").display().to_string();
+        let server = setup.server.display().to_string();
+        std::fs::write(&setup.policy, policy.replace(&server, &code)).unwrap();
+        setup.interpreter = Some(interpreter.clone());
+        let mut session = setup.start(MECHANISMS.1[0], &[]);
+        if session.handshake().is_none() {
+            panic!("{what}: {}", session.finish().stderr);
+        }
+        let said = [
+            (ip.to_string(), open),
+            (ip.to_string(), closed),
+            ("name.invalid".into(), open),
+        ]
+        .map(|(host, port)| {
+            let asked = dial(format!("{host} {port}")).replace(r#""op":"dial","#, "");
+            session.call("b", &asked).1
+        });
+        let end = session.finish();
+        assert!(end.success, "{what}: {}", end.stderr);
+        // Whether it loads the library depends on how Apple signed it.
+        if interpreter == of_macos && !takes_a_library(REAL_PYTHON) {
+            assert_eq!(said, ["refused"; 3], "{what}: {}", end.stderr);
+            record(&format!("{what}: loads no library and reached nothing"));
+            continue;
+        }
+        let expected = ["ok", "refused", "refused"];
+        assert_eq!(said, expected, "{what}: {}", end.stderr);
+        // The name reached the proxy, which judged it.
+        assert!(end.audit.contains("name.invalid"), "{what}: {}", end.audit);
+        record(&format!(
+            "{what}: {} reached its destination",
+            interpreter.display()
+        ));
     }
 }
 

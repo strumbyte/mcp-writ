@@ -4,6 +4,7 @@
 //! and spawns child processes via `sandbox-exec`. Discovery uses a private
 //! profile file because an expanded exact-path policy can exceed Darwin's ARG_MAX.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -550,25 +551,34 @@ pub(crate) fn staged_exec_dyld_fallback_dirs(staged: &Path, real_exe: &Path) -> 
 /// wrapper survives — bash is already running when `export` executes,
 /// and the following `exec` targets an unrestricted binary whose dyld
 /// honors the var. Outside the bash arm the env applies directly.
-pub(crate) fn exec_a_command(fallback_dirs: &[PathBuf]) -> String {
-    const EXEC_A: &str = "builtin exec -a \"$0\" \"$@\"";
-    if fallback_dirs.is_empty() {
-        return EXEC_A.to_string();
+/// `library` is to be loaded into the workload, and reaches it the same way.
+pub(crate) fn exec_a_command(fallback_dirs: &[PathBuf], library: Option<&Path>) -> String {
+    let library: Vec<PathBuf> = library.map(Path::to_path_buf).into_iter().collect();
+    let mut command = String::new();
+    for (name, paths) in [
+        ("DYLD_FALLBACK_LIBRARY_PATH", fallback_dirs),
+        ("DYLD_INSERT_LIBRARIES", &library),
+    ] {
+        if paths.is_empty() {
+            continue;
+        }
+        let joined = paths
+            .iter()
+            .map(|d| d.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(":");
+        // Single-quote the path list; a literal ' re-opens and escapes.
+        let quoted = joined.replace('\'', "'\\''");
+        command.push_str(&format!("export {name}='{quoted}'; "));
     }
-    let joined = fallback_dirs
-        .iter()
-        .map(|d| d.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(":");
-    // Single-quote the path list; a literal ' re-opens and escapes.
-    let quoted = joined.replace('\'', "'\\''");
-    format!("export DYLD_FALLBACK_LIBRARY_PATH='{quoted}'; {EXEC_A}")
+    command + "builtin exec -a \"$0\" \"$@\""
 }
 
 /// Starts the server inside the sandbox where [`launched_by_shell`] says so.
 pub(crate) const LAUNCH_SHELL: &str = "/bin/bash";
 
 /// Whether `program` needs [`LAUNCH_SHELL`] to run under the name `command`.
+/// One that loads a library ([`EgressProfile::loads_library`]) always does.
 pub(crate) fn launched_by_shell(program: &Path, command: &str) -> bool {
     program != Path::new(command)
 }
@@ -606,20 +616,39 @@ pub(crate) fn apply_exec_a_wrapper(
 ) {
     match program {
         Some(p) if launched_by_shell(p, command) => {
-            cmd.arg(LAUNCH_SHELL)
-                .arg("-p")
-                .arg("-c")
-                .arg(exec_a_command(
-                    &crate::warden::env::spawn_dyld_fallback_dirs(opts),
-                ))
-                .arg(command)
-                .arg(p)
-                .args(args);
+            launch_by_shell(cmd, opts, None, p, OsStr::new(command)).args(args);
         }
         _ => {
             cmd.arg(command).args(args);
         }
     }
+}
+
+/// The same for a process with a proxy of its own, which loads `library` if it
+/// is given.
+pub(crate) fn apply_library_wrapper(
+    cmd: &mut tokio::process::Command,
+    launch: &super::macos_proxy::library::handoff::Launch,
+    library: Option<&Path>,
+    opts: &SpawnOptions,
+) {
+    let (name, args) = launch.args.split_first().expect("the name of the program");
+    launch_by_shell(cmd, opts, library, &launch.program, name).args(args);
+}
+
+fn launch_by_shell<'a>(
+    cmd: &'a mut tokio::process::Command,
+    opts: &SpawnOptions,
+    library: Option<&Path>,
+    program: &Path,
+    name: &OsStr,
+) -> &'a mut tokio::process::Command {
+    let fallback = crate::warden::env::spawn_dyld_fallback_dirs(opts);
+    cmd.arg(LAUNCH_SHELL)
+        .args(["-p", "-c"])
+        .arg(exec_a_command(&fallback, library))
+        .arg(name)
+        .arg(program)
 }
 
 /// The script an interpreted launch runs.
@@ -894,9 +923,14 @@ pub fn generate_sbpl_for_spawn(
 /// resolver (mDNSResponder) is not granted at all either (an OS-resolved
 /// name could reach an external DNS server the policy never judged —
 /// resolution is the proxy's job).
-pub(super) enum EgressProfile {
+pub(crate) enum EgressProfile {
     Native,
-    ConnectProxy { proxy_port: u16 },
+    ConnectProxy {
+        proxy_port: u16,
+        /// The library loaded into the process, for programs that know no
+        /// proxy.
+        library: Option<PathBuf>,
+    },
 }
 
 impl EgressProfile {
@@ -904,10 +938,18 @@ impl EgressProfile {
     /// version 3 a destination beyond this machine is refused instead.
     pub(super) fn planned(policy: &Policy) -> Self {
         if policy.uses_isolation() && crate::policy::isolation::network::needs_proxy(policy) {
-            Self::ConnectProxy { proxy_port: 0 }
+            Self::ConnectProxy {
+                proxy_port: 0,
+                library: Some(super::macos_proxy::library::planned_path()),
+            }
         } else {
             Self::Native
         }
+    }
+
+    /// Whether `run` starts the process of `policy` with a library.
+    pub(crate) fn loads_library(policy: &Policy) -> bool {
+        matches!(Self::planned(policy), Self::ConnectProxy { .. })
     }
 }
 
@@ -1909,7 +1951,21 @@ pub(super) fn sbpl_profile_for_spawn(
 
     // --- Network rules ---
     let proxied = matches!(egress, EgressProfile::ConnectProxy { .. });
-    if let EgressProfile::ConnectProxy { proxy_port } = egress {
+    if let EgressProfile::ConnectProxy {
+        proxy_port,
+        library,
+    } = egress
+    {
+        if let Some(library) = library {
+            p.push_str(&library_rules(&library)?);
+            fs_grant(
+                &mut grants,
+                &library.to_string_lossy(),
+                FsAccess::Execute,
+                GrantOrigin::Runtime,
+                Some("takes the connections of programs that know no proxy to it"),
+            );
+        }
         // The single endpoint every outbound TCP connect is pinned to —
         // the loopback CONNECT proxy, which evaluates the policy's real
         // destination rules. Emitted unconditionally so the kernel
@@ -2207,6 +2263,20 @@ pub(super) fn sbpl_profile_for_spawn(
     Ok((p, grants))
 }
 
+/// The library is loaded, the relays beside it are started, and neither is
+/// written, also where the policy lets the process write around them. The
+/// folders above are those of the private temporary folder, and open like them.
+fn library_rules(library: &Path) -> Result<String, WardenError> {
+    let folder = library.parent().unwrap_or(library);
+    let file = escape_sbpl_path(&library.to_string_lossy())?;
+    let folder = escape_sbpl_path(&folder.to_string_lossy())?;
+    Ok(format!(
+        "(allow file-read* process-exec (subpath \"{folder}\"))\n\
+         (allow file-map-executable (literal \"{file}\"))\n\
+         (deny file-write* (subpath \"{folder}\"))\n"
+    ))
+}
+
 /// Resolve a policy path to the form the kernel matches. Sandbox filters
 /// compare the fully-resolved vnode path, so a grant written as `/tmp/x`
 /// would never match `/private/tmp/x`. Canonicalize the deepest existing
@@ -2315,6 +2385,17 @@ pub struct PrivateTmpDir {
 }
 
 impl PrivateTmpDir {
+    pub(crate) fn create(label: &str) -> Result<Self, WardenError> {
+        crate::fspriv::create_private_tempdir(label)
+            .map(|path| Self { path })
+            .map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Prepare,
+                    format!("creating private TMPDIR: {e}"),
+                )
+            })
+    }
+
     pub(super) fn profile_argument(
         &self,
         profile: String,
@@ -2356,14 +2437,7 @@ impl Drop for PrivateTmpDir {
 
 /// Create a per-launch private directory used as TMPDIR inside the sandbox.
 pub fn create_private_tmpdir() -> Result<PrivateTmpDir, WardenError> {
-    crate::fspriv::create_private_tempdir("sbx")
-        .map(|path| PrivateTmpDir { path })
-        .map_err(|e| {
-            WardenError::sandbox_setup(
-                SandboxStage::Prepare,
-                format!("creating private TMPDIR: {e}"),
-            )
-        })
+    PrivateTmpDir::create("sbx")
 }
 
 /// Child process plus the private TMPDIR that must outlive it.

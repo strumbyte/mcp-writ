@@ -244,6 +244,7 @@ impl ConnectProxy {
             let _ = inbound.write_all(RESPONSE_407).await;
             return;
         }
+        let silent = connect && head_field(&head, "mcp-writ-answer") == Some("none");
         // What the destination gets before anything else, if not a tunnel.
         let parsed = match url {
             Some((authority, path)) if !connect => {
@@ -262,14 +263,14 @@ impl ConnectProxy {
             Ok(v) => v,
             Err(()) => {
                 self.stats.rejected_head.fetch_add(1, Ordering::Relaxed);
-                let _ = inbound.write_all(RESPONSE_400).await;
+                refuse(&mut inbound, silent, RESPONSE_400).await;
                 return;
             }
         };
 
         let candidates = match self.evaluate(host, port).await {
             Err(status) => {
-                let _ = inbound.write_all(status).await;
+                refuse(&mut inbound, silent, status).await;
                 return;
             }
             Ok(c) => c,
@@ -284,7 +285,7 @@ impl ConnectProxy {
             self.stats
                 .rejected_saturated
                 .fetch_add(1, Ordering::Relaxed);
-            let _ = inbound.write_all(RESPONSE_503).await;
+            refuse(&mut inbound, silent, RESPONSE_503).await;
             return;
         };
         drop(handshake_permit);
@@ -328,11 +329,12 @@ impl ConnectProxy {
         }
         let Some((mut outbound, cand)) = dialed else {
             self.stats.dial_failed.fetch_add(1, Ordering::Relaxed);
-            let _ = inbound.write_all(RESPONSE_502).await;
+            refuse(&mut inbound, silent, RESPONSE_502).await;
             return;
         };
         let begun = match &request {
             Some(request) => outbound.write_all(request).await,
+            None if silent => Ok(()),
             None => inbound.write_all(RESPONSE_200).await,
         };
         if begun.is_err() {
@@ -814,23 +816,33 @@ fn parse_request_line(head: &[u8]) -> Option<(&str, &str)> {
 }
 
 /// Whether the head carries `Proxy-Authorization:` with the expected
-/// credential (header names are case-insensitive; the credential is
-/// exact).
+/// credential, which is exact.
 fn head_has_auth(head: &[u8], expected: &str) -> bool {
-    let Ok(text) = std::str::from_utf8(head) else {
-        return false;
-    };
-    for line in text.split("\r\n").skip(1) {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("proxy-authorization")
-        {
-            return value.trim() == expected;
-        }
+    head_field(head, "proxy-authorization") == Some(expected)
+}
+
+/// The first value of a header, whose name may be in any case.
+fn head_field<'a>(head: &'a [u8], wanted: &str) -> Option<&'a str> {
+    std::str::from_utf8(head)
+        .ok()?
+        .split("\r\n")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case(wanted))
+        .map(|(_, value)| value.trim())
+}
+
+/// A client that asked for no answer learns of a refusal by a reset. It is a
+/// program that takes the connection for one to the destination itself, and
+/// would read an answer as coming from there
+/// (`library/dialer.rs`).
+async fn refuse(inbound: &mut TcpStream, silent: bool, status: &[u8]) {
+    if silent {
+        let _ = inbound.set_zero_linger();
+    } else {
+        let _ = inbound.write_all(status).await;
     }
-    false
 }
 
 /// `CONNECT` authority → host kind + port. Accepts `host:port`,

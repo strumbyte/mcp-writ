@@ -26,7 +26,13 @@
 //!                an abstract UNIX socket (Linux)
 //!   dial         connect to this address and port, and read a byte from there;
 //!                through the proxy if the process has been given one (macOS)
-//!   dial_past    the same, without the proxy
+//!   dial_past    the same, without the proxy, and past a library that stands
+//!                in for the system's own function (macOS)
+//!   dial_plain   the same as a program does that knows no proxy
+//!   dial_by      do the second word in a program that is started in the way
+//!                that the first one names, and may be all that a shell does,
+//!                a part of it, a program that `env` finds as a part of it, or
+//!                a script (macOS)
 //!   proxy        the address and port of that proxy (macOS)
 //!   datagram     send a byte over UDP to this address and port (macOS)
 //!   pid          the ID of this process
@@ -105,7 +111,13 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
             Some(proxy) => tunnel(&proxy, value),
             None => said(dial(value)),
         },
+        #[cfg(not(target_os = "macos"))]
         "dial_past" => said(dial(value)),
+        #[cfg(target_os = "macos")]
+        "dial_past" => said(dial_past(value)),
+        "dial_plain" => said(std::net::TcpStream::connect(value).and_then(hear)),
+        #[cfg(target_os = "macos")]
+        "dial_by" => dial_by(dir, value),
         #[cfg(target_os = "macos")]
         "proxy" => match proxy() {
             Some(proxy) => proxy.split_once('@').expect("a credential").1.into(),
@@ -119,14 +131,100 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
     }
 }
 
-/// A connection alone proves nothing: a proxy may take it and then end it.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 fn dial(address: &str) -> std::io::Result<()> {
-    use std::io::Read;
     let address = address.parse().expect("an address and a port");
-    let limit = std::time::Duration::from_secs(3);
-    let mut stream = std::net::TcpStream::connect_timeout(&address, limit)?;
-    stream.set_read_timeout(Some(limit))?;
+    std::net::TcpStream::connect_timeout(&address, LIMIT).and_then(hear)
+}
+
+/// A connection alone proves nothing: a proxy may take it and then end it.
+fn hear(mut stream: std::net::TcpStream) -> std::io::Result<()> {
+    use std::io::Read;
+    stream.set_read_timeout(Some(LIMIT))?;
     stream.read_exact(&mut [0])
+}
+
+/// Asks the system itself.
+#[cfg(target_os = "macos")]
+fn dial_past(address: &str) -> std::io::Result<()> {
+    use std::os::fd::FromRawFd;
+    extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn syscall(number: i32, ...) -> i32;
+    }
+    const CONNECT: i32 = 98;
+    let to = socket_address(address);
+    // SAFETY: scalar arguments; then an address with its size. The stream owns
+    // the socket.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let socket = socket(2, 1, 0);
+        if socket < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let stream = std::net::TcpStream::from_raw_fd(socket);
+        if syscall(CONNECT, socket, to.as_ptr(), 16_u32) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        hear(stream)
+    }
+}
+
+/// `sockaddr_in`: its length, AF_INET, the port, the address, and zeros.
+#[cfg(target_os = "macos")]
+fn socket_address(address: &str) -> [u8; 16] {
+    let address: std::net::SocketAddrV4 = address.parse().expect("an IPv4 address and a port");
+    let mut out = [0u8; 16];
+    out[..2].copy_from_slice(&[16, 2]);
+    out[2..4].copy_from_slice(&address.port().to_be_bytes());
+    out[4..8].copy_from_slice(&address.ip().octets());
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn dial_by(dir: &Path, value: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    let (way, address) = value.split_once(' ').expect("a way and an address");
+    let program = std::env::current_exe().expect("this program"); // nosemgrep: rust.lang.security.current-exe.current-exe
+    let name = program.file_name().and_then(|name| name.to_str());
+    let name = name.expect("a name");
+    let start = format!("'{}' '{}'", program.display(), dir.display());
+    let mut command = match way {
+        "shell" | "part" | "found" => {
+            let mut shell = Command::new("sh");
+            shell.arg("-c").arg(match way {
+                "shell" => start,
+                "found" => format!("cd / && env {name} '{}'", dir.display()),
+                _ => format!("cd / && {start}"),
+            });
+            shell
+        }
+        _ => {
+            // `env` looks for this program on the PATH.
+            let first = format!("#!/usr/bin/env {name}\n");
+            let script = std::env::temp_dir().join("script"); // nosemgrep: rust.lang.security.temp-dir.temp-dir
+            std::fs::write(&script, first).expect("write a script");
+            let mode = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(&script, mode).expect("make it a program");
+            let mut command = Command::new(script);
+            command.env("PATH", program.parent().expect("a folder"));
+            command
+        }
+    };
+    let child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            writeln!(child.stdin.take().expect("its input"), "dial_plain {address}")?;
+            child.wait_with_output()
+        });
+    match child {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).trim().into(),
+        Err(e) => format!("not started: {e}"),
+    }
 }
 
 /// The name, password and address of the process's own proxy.
@@ -275,12 +373,7 @@ fn datagram(address: &str) -> String {
             address_length: u32,
         ) -> isize;
     }
-    let address: std::net::SocketAddrV4 = address.parse().expect("an IPv4 address and a port");
-    // `sockaddr_in`: its length, AF_INET, the port, the address, and zeros.
-    let mut to = [0u8; 16];
-    to[..2].copy_from_slice(&[16, 2]);
-    to[2..4].copy_from_slice(&address.port().to_be_bytes());
-    to[4..8].copy_from_slice(&address.ip().octets());
+    let to = socket_address(address);
     // SAFETY: scalar arguments, then one byte and an address with their sizes.
     // The socket ends with this process.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage

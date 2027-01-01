@@ -558,8 +558,10 @@ pub const MACOS_CONNECT_PROXY: MechanismCapability = MechanismCapability {
     optional: &[],
     deficiencies: &[
         "TCP only — the profile denies all UDP egress outright",
-        "the workload must use the injected proxy env — a client ignoring it has \
-         no egress (fail-closed, but proxy-unaware apps cannot egress)",
+        "a client that ignores the injected proxy env gets out only through the \
+         library that `run` loads into it, which programs of macOS itself and \
+         some signed ones do not load; without it, and under `macos-proxy-run`, \
+         it has no egress (fail-closed)",
         "the proxy is trusted code in the launcher process — a launcher \
          compromise voids the mechanism",
         "minted name->IP grants use a fixed 5-minute cap — getaddrinfo exposes \

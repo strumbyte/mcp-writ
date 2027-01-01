@@ -26,7 +26,8 @@
 //!   on datagram sockets is denied outright.
 //! - **the OS resolver** — `com.apple.mDNSResponder` is not granted,
 //!   so `getaddrinfo` fails inside the sandbox. A workload resolves
-//!   nothing locally; it hands hostnames to the proxy and the proxy
+//!   nothing locally; it, or the library that `run` loads into it
+//!   ([`library`]), hands hostnames to the proxy and the proxy
 //!   resolves outside the sandbox. This is the plan's fail-closed
 //!   posture: an OS-resolved name could reach an upstream DNS server
 //!   the policy never judged (a covert egress channel).
@@ -53,6 +54,7 @@
 //! unenforced (its egress is loopback-only either way — supervision
 //! is about not stranding the workload, not about a wider hole).
 
+pub(crate) mod library;
 mod proxy;
 #[cfg(target_os = "macos")]
 mod report;

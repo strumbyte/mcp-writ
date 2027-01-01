@@ -300,7 +300,11 @@ impl<'a> PreparedLaunch<'a> {
             };
             let code = code_map_dirs(resolved_exe, argv);
             self.spawn_opts.server_code = server_code(resolved_exe, argv, &code);
-            if launched_by_shell(&exe, spawn_argv.first().map_or("", String::as_str)) {
+            let mut wardens =
+                std::iter::once(&self.warden).chain(self.workers.iter().map(|w| &w.warden));
+            let library = wardens.any(|warden| warden.uses_connect_proxy());
+            let renamed = launched_by_shell(&exe, spawn_argv.first().map_or("", String::as_str));
+            if library || renamed {
                 self.spawn_opts.server_code.push(LAUNCH_SHELL.into());
             }
             self.spawn_opts.exec_map_dirs.extend(code);

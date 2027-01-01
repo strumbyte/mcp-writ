@@ -55,7 +55,10 @@ async fn build_proxy_command(
     let (sbpl, _grants) = super::super::macos_sandbox::sbpl_profile_with_egress(
         policy,
         &tmpdir.path().to_string_lossy(),
-        EgressProfile::ConnectProxy { proxy_port },
+        EgressProfile::ConnectProxy {
+            proxy_port,
+            library: None,
+        },
         &opts.exec_map_dirs,
     )?;
 
