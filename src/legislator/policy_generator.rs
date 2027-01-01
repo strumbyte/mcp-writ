@@ -532,7 +532,10 @@ fn isolated_tool_permissions(
 fn emit_workers(out: &mut String) {
     out.push_str(
         "    // Tools with different permissions run in separate processes. Give tools that\n\
-         \u{20}   // share something in memory the same `worker=\"name\"`.\n\
+         \u{20}   // share something in memory the same `worker=\"name\"`. If loading the policy\n\
+         \u{20}   // asks for `control`, write `workers \"split\" control=\"tool name\"`: the process\n\
+         \u{20}   // of that tool then answers everything but tool calls. Take the one with the\n\
+         \u{20}   // fewest permissions.\n\
          \u{20}   workers \"split\"\n\
          \u{20}   // `runtime` is for the server process, not for tool arguments. A tool has only\n\
          \u{20}   // what its own `filesystem`, `network` and `process` allow.\n",
