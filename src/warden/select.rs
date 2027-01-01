@@ -363,6 +363,7 @@ impl LinuxSelection {
                 failed_stage: p.failed_stage.clone(),
                 detail: p.detail.clone(),
             }),
+            connect_proxy: None,
             // The `namespaced` session member exists on the namespaced
             // route only — pre-allocated so the report's finalize step
             // can fill `stats`/`sandbox_applied` in place.

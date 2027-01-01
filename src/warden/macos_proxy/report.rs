@@ -17,9 +17,10 @@ pub const LIMITATIONS: &[&str] = &[
      SBPL profile denies all UDP egress outright (a UDP-capable allow \
      rule is unenforced on this path, warned at startup)",
     "the workload must use the injected proxy env (or connect to the \
-     listener explicitly): a client that ignores proxy env vars has no \
-     egress at all — that is fail-closed, but it means applications \
-     without proxy support cannot egress",
+     listener explicitly): a client that ignores proxy env vars reaches \
+     only the local ports that the policy allows — that is \
+     fail-closed, but it means applications without proxy support \
+     cannot egress",
     "enforcement relies on the sandbox pinning every outbound TCP \
      connect to loopback — a sibling process on the host that learns \
      the per-launch credential could use the proxy, and a workload \
@@ -29,8 +30,8 @@ pub const LIMITATIONS: &[&str] = &[
      refusals emit sandbox.network_denied; a direct connect the \
      profile refuses leaves no audit record (documented observation \
      gap, same as the native path)",
-    "rejections before policy evaluation (malformed head, non-CONNECT \
-     method, missing credential) bump proxy_stats counters only — \
+    "rejections before policy evaluation (malformed head, neither \
+     CONNECT nor an http:// URL, missing credential) bump proxy_stats counters only — \
      sandbox.network_denied records destination verdicts, not \
      protocol-level refusals",
     "IP destinations are judged as the endpoint the dial reaches: \
@@ -205,7 +206,10 @@ pub fn report_json(
                         Ok(())
                     }),
                 )?;
-                p.member("protocol", "CONNECT host:port (RFC 7231), Basic proxy-auth")?;
+                p.member(
+                    "protocol",
+                    "CONNECT host:port (RFC 7231) or plain http:// requests, Basic proxy-auth",
+                )?;
                 Ok(())
             }),
         )?;

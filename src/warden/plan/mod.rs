@@ -620,7 +620,7 @@ pub(super) fn egress_layers_plan(
     policy: &Policy,
     mechanism: WindowsNativeMechanism,
 ) -> EgressLayersPlan {
-    let (name, ip) = os_egress_layer_status(mechanism);
+    let (name, ip) = os_egress_layer_status(policy, mechanism);
     EgressLayersPlan {
         default_action: if policy.network.outbound.deny_all_others {
             "deny_all"

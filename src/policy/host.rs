@@ -392,6 +392,76 @@ pub(crate) fn analyze_policy_cidr(value: &str) -> Result<(String, Option<u16>, b
     ))
 }
 
+/// Destinations the proxy never dials, whatever the policy allows:
+/// on the host network these names address the *host's* services, not
+/// anything inside the sandbox. A CONNECT to them would turn the
+/// proxy into an SSRF relay. The input is judged as the endpoint the
+/// dial reaches — [`dialed_endpoint`] unwraps v4-mapped and NAT64
+/// well-known spellings, so `64:ff9b::127.0.0.1` cannot slip past
+/// the guard as an IPv6 destination. 6to4/Teredo spellings embed a
+/// router or client-mapped v4 — never the dialed endpoint — so they
+/// are guarded as the v6 they are.
+pub(crate) fn is_protected_dest(ip: &IpAddr) -> bool {
+    let endpoint = dialed_endpoint(*ip);
+    PROTECTED_RANGES
+        .iter()
+        .any(|range| cidr_contains(range, &endpoint))
+}
+
+/// What [`is_protected_dest`] refuses. No two of them make up a larger range.
+const PROTECTED_RANGES: [&str; 8] = [
+    "127.0.0.0/8",
+    // "This host on this network" (RFC 1122); some stacks route it to local
+    // services.
+    "0.0.0.0/8",
+    // Link-local.
+    "169.254.0.0/16",
+    "fe80::/10",
+    // Multicast, and broadcast.
+    "224.0.0.0/4",
+    "ff00::/8",
+    "255.255.255.255/32",
+    // Unspecified and loopback.
+    "::/127",
+];
+
+/// Whether [`is_protected_dest`] holds for every address of the canonical
+/// rule `range`.
+pub(crate) fn cidr_is_protected(range: &str) -> bool {
+    let Some((first, prefix)) = parse_policy_cidr(range) else {
+        return false;
+    };
+    // A range within the well-known NAT64 prefix is dialed as the IPv4 range
+    // that it embeds.
+    let dialed = match dialed_endpoint(first) {
+        IpAddr::V4(v4) if first.is_ipv6() && prefix >= 96 => format!("{v4}/{}", prefix - 96),
+        _ => range.to_string(),
+    };
+    PROTECTED_RANGES
+        .iter()
+        .any(|protected| cidr_covers(protected, &dialed))
+}
+
+/// Whether [`endpoint_is_protected`] can hold for an address of the canonical
+/// rule `range`. An IPv6 range that embeds IPv4 addresses always counts.
+pub(crate) fn cidr_touches_protected(range: &str) -> bool {
+    const MORE_RANGES: [&str; 8] = [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "fc00::/7",
+        // IPv4-mapped, NAT64 and 6to4.
+        "::ffff:0:0/96",
+        "64:ff9b::/96",
+        "2002::/16",
+    ];
+    PROTECTED_RANGES
+        .iter()
+        .chain(&MORE_RANGES)
+        .any(|protected| cidr_intersects(protected, range))
+}
+
 /// Mask `addr` to `prefix` bits — the canonical network address of a
 /// CIDR rule.
 fn mask_cidr_addr(addr: IpAddr, prefix: u32) -> IpAddr {
@@ -1087,6 +1157,70 @@ mod tests {
         assert!(!cidr_contains("2001:db8::/32", &ip)); // family mismatch
         assert!(!cidr_contains("10.0.0.0/8", &v6));
         assert!(!cidr_contains("not-a-cidr", &ip));
+    }
+
+    #[test]
+    fn a_range_is_protected_only_as_a_whole() {
+        for (range, protected) in [
+            ("127.0.0.0/8", true),
+            ("169.254.0.0/16", true),
+            ("169.254.169.254/32", true),
+            ("224.0.0.0/8", true),
+            ("224.0.0.0/4", true),
+            ("255.255.255.255/32", true),
+            ("::1/128", true),
+            ("::/127", true),
+            ("fe80::/10", true),
+            ("ff00::/8", true),
+            // Dialed as the IPv4 range inside.
+            ("64:ff9b::7f00:0/104", true),
+            ("64:ff9b::e000:0/100", true),
+            // Both ends are protected, 8.8.8.8 between them is not.
+            ("64:ff9b::/96", false),
+            ("64:ff9b::/97", false),
+            ("64:ff9b::/95", false),
+            ("169.254.0.0/15", false),
+            ("224.0.0.0/3", false),
+            ("0.0.0.0/0", false),
+            ("::/0", false),
+            ("10.0.0.0/8", false),
+            ("2001:db8::/32", false),
+        ] {
+            assert_eq!(cidr_is_protected(range), protected, "{range}");
+        }
+    }
+
+    #[test]
+    fn a_range_touches_protected_space_if_one_address_is_protected() {
+        for (range, touches) in [
+            ("10.9.9.9/32", true),
+            ("172.31.0.0/16", true),
+            ("192.168.1.0/24", true),
+            ("100.127.0.0/16", true),
+            ("169.254.169.254/32", true),
+            ("fd00::/8", true),
+            ("64:ff9b::a00:1/128", true),
+            ("2002:a00:1::/48", true),
+            ("0.0.0.0/0", true),
+            ("::/0", true),
+            ("8.0.0.0/6", true),
+            ("1.1.1.1/32", false),
+            ("8.8.8.0/24", false),
+            ("172.32.0.0/16", false),
+            ("100.128.0.0/16", false),
+            ("2606:4700::/32", false),
+        ] {
+            assert_eq!(cidr_touches_protected(range), touches, "{range}");
+        }
+        // No address that the proxy holds to be protected is missed.
+        let sample = |first: u8, second: u8| IpAddr::from([first, second, 1, 1]);
+        for address in (0..=255).flat_map(|a| (0..=255).map(move |b| sample(a, b))) {
+            assert_eq!(
+                cidr_touches_protected(&ip_literal_cidr(address)),
+                endpoint_is_protected(&address),
+                "{address}"
+            );
+        }
     }
 
     #[test]

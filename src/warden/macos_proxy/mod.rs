@@ -1,4 +1,5 @@
-//! PR-11 PoC — macOS loopback CONNECT proxy path:
+//! macOS loopback CONNECT proxy path, used by `macos-proxy-run` and by
+//! `run` for a version 4 process whose destinations are limited:
 //! a `sandbox-exec` profile whose only outbound TCP endpoint is a
 //! loopback CONNECT proxy, plus an in-process proxy that evaluates the
 //! policy's name/IP destination rules and dials outward itself.
@@ -53,12 +54,22 @@
 //! is about not stranding the workload, not about a wider hole).
 
 mod proxy;
+#[cfg(target_os = "macos")]
 mod report;
+mod runtime;
+#[cfg(target_os = "macos")]
 mod spawn;
 
+pub(crate) use crate::policy::host::is_protected_dest;
+#[cfg(target_os = "macos")]
 pub(crate) use crate::warden::macos_sandbox::SpawnLiveness;
 pub(crate) use proxy::{ConnectProxy, ConnectProxyConfig, ProxyStats};
+#[cfg(target_os = "macos")]
 pub(crate) use report::report_json;
+#[cfg(target_os = "macos")]
+pub(crate) use runtime::apply_proxy_env;
+pub(crate) use runtime::{ConnectProxyRuntime, apply_worker_proxy_env, start};
+#[cfg(target_os = "macos")]
 pub(crate) use spawn::spawn_proxy_child;
 
 use std::net::SocketAddr;
@@ -122,36 +133,6 @@ pub(crate) struct ProxyEndpoint {
     /// The expected `Proxy-Authorization` credential password
     /// ([`PROXY_USER`] is the fixed username).
     pub token: String,
-}
-
-/// Destinations the proxy never dials, whatever the policy allows:
-/// on the host network these names address the *host's* services, not
-/// anything inside the sandbox. A CONNECT to them would turn the
-/// proxy into an SSRF relay. The input is judged as the endpoint the
-/// dial reaches — [`dialed_endpoint`] unwraps v4-mapped and NAT64
-/// well-known spellings, so `64:ff9b::127.0.0.1` cannot slip past
-/// the guard as an IPv6 destination. 6to4/Teredo spellings embed a
-/// router or client-mapped v4 — never the dialed endpoint — so they
-/// are guarded as the v6 they are.
-pub(crate) fn is_protected_dest(ip: &std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match crate::policy::host::dialed_endpoint(*ip) {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                // 0.0.0.0/8 — "this host on this network" (RFC 1122);
-                // some stacks route it to local services.
-                || v4.octets()[0] == 0
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        }
-    }
 }
 
 /// Generate a fresh per-launch proxy credential (32 hex chars).

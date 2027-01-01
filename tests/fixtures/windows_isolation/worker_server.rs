@@ -24,7 +24,11 @@
 //!   bounding     whether this capability can still be gained (Linux)
 //!   bind, connect
 //!                an abstract UNIX socket (Linux)
-//!   dial         connect to this address and port, and read a byte from there
+//!   dial         connect to this address and port, and read a byte from there;
+//!                through the proxy if the process has been given one (macOS)
+//!   dial_past    the same, without the proxy
+//!   proxy        the address and port of that proxy (macOS)
+//!   datagram     send a byte over UDP to this address and port (macOS)
 //!   pid          the ID of this process
 //!   exit         end at once
 
@@ -97,7 +101,18 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
         ),
         "load" => load(&place.join("program.exe")),
         "kill" => reach(value.parse().expect("a process ID")),
-        "dial" => said(dial(value)),
+        "dial" => match proxy() {
+            Some(proxy) => tunnel(&proxy, value),
+            None => said(dial(value)),
+        },
+        "dial_past" => said(dial(value)),
+        #[cfg(target_os = "macos")]
+        "proxy" => match proxy() {
+            Some(proxy) => proxy.split_once('@').expect("a credential").1.into(),
+            None => "none".into(),
+        },
+        #[cfg(target_os = "macos")]
+        "datagram" => datagram(value),
         "pid" => std::process::id().to_string(),
         "exit" => std::process::exit(3),
         _ => "ok".into(),
@@ -112,6 +127,57 @@ fn dial(address: &str) -> std::io::Result<()> {
     let mut stream = std::net::TcpStream::connect_timeout(&address, limit)?;
     stream.set_read_timeout(Some(limit))?;
     stream.read_exact(&mut [0])
+}
+
+/// The name, password and address of the process's own proxy.
+fn proxy() -> Option<String> {
+    let url = std::env::var("HTTPS_PROXY").ok()?;
+    let rest = url.strip_prefix("http://")?;
+    rest.starts_with("mcpwrit:").then(|| rest.to_string())
+}
+
+/// `ok`, or the status with which the proxy refused.
+fn tunnel(proxy: &str, destination: &str) -> String {
+    use std::io::Read;
+    let (credential, address) = proxy.split_once('@').expect("a credential");
+    let limit = Some(std::time::Duration::from_secs(15));
+    let talk = || -> std::io::Result<Vec<u8>> {
+        let mut stream = std::net::TcpStream::connect(address)?;
+        stream.set_read_timeout(limit)?;
+        let credential = base64(credential.as_bytes());
+        write!(
+            stream,
+            "CONNECT {destination} HTTP/1.1\r\nProxy-Authorization: Basic {credential}\r\n\r\n"
+        )?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).map(|_| answer)
+    };
+    match talk() {
+        Ok(answer) if answer.ends_with(b"\r\n\r\n!") => "ok".into(),
+        Ok(answer) => {
+            let answer = String::from_utf8_lossy(&answer);
+            format!("status {}", answer.split(' ').nth(1).unwrap_or("none"))
+        }
+        Err(e) => said::<()>(Err(e)),
+    }
+}
+
+fn base64(data: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let bits = (0..3).fold(0, |bits, at| {
+            bits << 8 | u32::from(chunk.get(at).copied().unwrap_or(0))
+        });
+        for at in 0..4 {
+            out.push(if at > chunk.len() {
+                '='
+            } else {
+                DIGITS[(bits >> (18 - 6 * at) & 63) as usize] as char
+            });
+        }
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -192,6 +258,38 @@ fn clone(paths: &str) -> String {
     // SAFETY: both end with a zero and outlive the call.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     result(unsafe { clonefile(from.as_ptr().cast(), to.as_ptr().cast(), 0) })
+}
+
+/// From a socket that was not bound: `UdpSocket` binds first, and a refusal of
+/// that would hide whether the sending is refused.
+#[cfg(target_os = "macos")]
+fn datagram(address: &str) -> String {
+    extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn sendto(
+            socket: i32,
+            data: *const u8,
+            length: usize,
+            flags: i32,
+            address: *const u8,
+            address_length: u32,
+        ) -> isize;
+    }
+    let address: std::net::SocketAddrV4 = address.parse().expect("an IPv4 address and a port");
+    // `sockaddr_in`: its length, AF_INET, the port, the address, and zeros.
+    let mut to = [0u8; 16];
+    to[..2].copy_from_slice(&[16, 2]);
+    to[2..4].copy_from_slice(&address.port().to_be_bytes());
+    to[4..8].copy_from_slice(&address.ip().octets());
+    // SAFETY: scalar arguments, then one byte and an address with their sizes.
+    // The socket ends with this process.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    result(unsafe {
+        match socket(2, 2, 0) {
+            -1 => -1,
+            socket => sendto(socket, b"!".as_ptr(), 1, 0, to.as_ptr(), 16) as i32,
+        }
+    })
 }
 
 #[cfg(target_os = "macos")]

@@ -2161,7 +2161,8 @@ reproducible diagnostics only.
   local client cannot piggyback the listener without it (`407` +
   `denied_auth` counter).
 - Per CONNECT: the proxy parses the authority, refuses malformed
-  heads (>8 KiB) and non-CONNECT methods, rejects
+  heads (>8 KiB) and everything but `CONNECT` and requests for an
+  `http://` URL, rejects
   loopback/unspecified/link-local/multicast destinations **before**
   policy evaluation (SSRF guard — on the host network those address
   host services), then evaluates name rules for hostname targets
@@ -2184,6 +2185,10 @@ reproducible diagnostics only.
   `sandbox.network_allowed`. Kernel-level SBPL denies (a direct
   connect bypassing the proxy) are unobservable to user space — the
   audited deny is the proxy's own evaluation result.
+- A plain `http://` request, which programs send to the proxy itself
+  (`GET http://host/path`), is judged by the authority of its URL in the
+  same way. It goes on to the destination with that authority as `Host`
+  and without the proxy's credential, one request per connection.
 - Name→IP grants minted by the proxy's own resolutions carry a fixed
   5-minute cap — `getaddrinfo` does not expose answer TTLs — and only
   re-authorize addresses the resolver actually vended for an allowed
@@ -2203,7 +2208,8 @@ denied outright; a UDP-capable allow rule is unenforced and warned —
 and a `proto=udp`-only `localhost:port` rule emits no `remote tcp`
 rule at all, since SBPL cannot carry the proto qualifier and the emit
 refuses to widen it); applications that ignore the injected proxy env
-have no egress at all — fail-closed but a real compatibility limit;
+reach only the local ports that the policy allows — fail-closed but a
+real compatibility limit;
 the proxy task is trusted code in the launcher — a launcher
 compromise voids the mechanism (for a boundary that does not trust
 the supervisor, Apple Container's VM/NAT isolation is the documented
@@ -2211,7 +2217,7 @@ stronger route — the `container` backend's host-side gate is a
 separate design, not implemented here); a host process that learns
 the credential could use the proxy; kernel SBPL denies leave no audit
 record, and protocol-level refusals (malformed head, non-CONNECT
-method, missing credential) bump `proxy_stats` counters only —
+request without an `http://` URL, missing credential) bump `proxy_stats` counters only —
 `sandbox.network_denied` records destination verdicts; the
 minted-grant TTL cap; name resolution is absolute — a short name that
 exists only through the host resolver's search domains does not
@@ -2226,13 +2232,21 @@ acceptance signal — this route adds a proxy, it does not strengthen
 the boundary; **no fallback** — if the route cannot start it refuses
 rather than substituting the `sandbox-exec`-only path.
 
-`macos-proxy-run` does not change the ordinary `run` path — `plan`
-keeps reporting the macOS layers as Auditor-only there; the mechanism
-appears only in this command's own `--report` output
+The ordinary `run` uses the same proxy for a worker of a
+`policy version=4` server whose destinations are limited. A worker that may
+reach nothing, or only ports of this machine, needs no proxy (see
+[policy authoring](policy-authoring.md)). `--report` shows the proxy for
+each such worker that was started as
+`mechanism.selected: "macos-connect-proxy"`, with the proxy's counters in `mechanism.connect_proxy`. `plan` shows the mechanism
+of the worker that starts first. The destinations of each worker are in
+`grants` and `denies` of `worker_plan.workers`, and `destination_limits`
+in `worker_plan.mechanisms` says what each mechanism can limit. Up to
+version 3, `run` is unchanged, and `plan` keeps reporting the macOS layers as Auditor-only.
+This command's own `--report` output shows the mechanism as follows
 (`capability.mechanism: "sbpl-loopback-connect-proxy"`, egress layer
 `os: "connect-proxy"` / `"connect-proxy + sbpl loopback pin"`,
-`proxy_stats` counters). Rollback is the native `run` command — host
-entries stay RPC-layer-only there, exactly as before.
+`proxy_stats` counters). Rollback is `run` with a policy up to version 3
+— host entries stay RPC-layer-only there, exactly as before.
 
 ### 4.14 `capability-matrix` — Machine-Readable Feature Matrix
 
@@ -2704,7 +2718,7 @@ Programs that the named command starts in turn must be named as well. `/usr/bin/
 
 **Launch reporting.** The per-launch enforcement report records only what is observable on macOS: SBPL profile generation and private `TMPDIR` creation (build phase, `verified`), the `sandbox-exec` spawn result, and a bounded initial-exit check (~150 ms) on the spawned process — a profile `sandbox-exec` rejects, or a workload that cannot exec, exits within milliseconds, but a workload that simply finishes quickly exits the same way, so an exit inside the window is recorded on `os.sandbox` as the child's termination state while the control stays `unknown` (the exit alone is not evidence the sandbox failed to apply). The per-domain controls (`os.fs`, `os.net.outbound`, `os.net.inbound`, `os.process`) stay `unknown` after a successful spawn: `sandbox-exec` exposes no query for kernel acceptance of individual rules, and a process that survives the window is not proof of it. A missing `sandbox-exec` binary fails the spawn itself (`os.sandbox` → `failed`).
 
-**Opt-in destination control.** The opt-in [`macos-proxy-run`](#413-macos-proxy-run--loopback-connect-proxy-destination-control) route (PR-11 PoC) closes the per-destination gap the table above shows: outbound TCP is pinned to a loopback CONNECT proxy that evaluates the policy's name/IP rules per CONNECT — hostname `allow`/`deny` rules and `cidr=`/`host=` IP rules are OS-enforced there (TCP only; UDP and in-sandbox DNS resolution stay denied). The native `run` path and its limitations above are unchanged — the proxy route must be selected explicitly and never substitutes silently.
+**Opt-in destination control.** The opt-in [`macos-proxy-run`](#413-macos-proxy-run--loopback-connect-proxy-destination-control) route (PR-11 PoC) closes the per-destination gap the table above shows: outbound TCP is pinned to a loopback CONNECT proxy that evaluates the policy's name/IP rules per CONNECT — hostname `allow`/`deny` rules and `cidr=`/`host=` IP rules are OS-enforced there (TCP only; UDP and in-sandbox DNS resolution stay denied). The `run` path and its limitations above are unchanged for policies up to version 3. With `policy version=4`, `run` uses this proxy for each worker whose destinations are limited, unless it may reach nothing or only ports of this machine.
 
 ### Per-OS enforcement matrix
 

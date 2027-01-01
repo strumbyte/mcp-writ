@@ -191,6 +191,20 @@ impl Setup {
         cmd
     }
 
+    /// What the server answers to one line, with nothing that limits it.
+    #[cfg(unix)]
+    fn say_outside(&self, line: &str) -> String {
+        let mut child = Command::new(&self.server)
+            .arg(&self.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
     fn start(&self, mechanism: &str, server: &[&str]) -> Session<'_> {
         self.start_with(mechanism, &[], server)
     }
@@ -1030,7 +1044,6 @@ fn a_shared_folder_stays_open_when_one_process_ends() {
 
 /// `dial` of the server, in a form the Auditor sees no destination in: what
 /// is refused here is refused by the system.
-#[cfg(any(target_os = "linux", windows))]
 fn dial(address: impl std::fmt::Display) -> String {
     let hex: String = address
         .to_string()
@@ -1040,46 +1053,54 @@ fn dial(address: impl std::fmt::Display) -> String {
     format!(r#""op":"dial","hex":"{hex}""#)
 }
 
-/// Something outside the loopback device that sends a byte, for programs of
-/// this machine. `None` without an address for it.
-#[cfg(target_os = "linux")]
-fn peer() -> Option<std::net::SocketAddr> {
-    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
-    // No packet is sent to find the address.
-    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-    if probe.connect((Ipv4Addr::new(203, 0, 113, 1), 53)).is_err() {
-        common::skip_e2e_test("no route for an IPv4 address");
-        return None;
-    }
-    let listener = TcpListener::bind((probe.local_addr().unwrap().ip(), 0)).unwrap();
-    let address = listener.local_addr().unwrap();
+/// A port at `ip` where every connection gets one byte.
+#[cfg(unix)]
+fn answering_port(ip: std::net::IpAddr) -> u16 {
+    let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let _ = stream.write_all(b"!");
         }
     });
-    Some(address)
+    port
+}
+
+/// A socket at an address of this machine that is reached without a loopback
+/// device. No packet is sent for it.
+#[cfg(unix)]
+fn outer_socket() -> Option<std::net::UdpSocket> {
+    use std::net::{Ipv4Addr, UdpSocket};
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let route = socket.connect((Ipv4Addr::new(203, 0, 113, 1), 53));
+    route.is_ok().then_some(socket)
 }
 
 /// Only the process of a tool that may connect can, and only to where that
 /// tool may.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn each_process_connects_only_to_where_its_tool_may() {
     use std::net::SocketAddr;
-    let (Some(first), Some(second)) = (peer(), peer()) else {
-        return;
+    let Some(probe) = outer_socket() else {
+        return common::skip_e2e_test("no route for an IPv4 address");
     };
-    let (ip, first, second) = (first.ip(), first.port(), second.port());
-    // The native route limits ports, the other one destinations too.
-    for (mechanism, host) in [("native", "*".to_string()), ("namespaced", ip.to_string())] {
+    let ip = probe.local_addr().unwrap().ip();
+    let [first, second] = [(); 2].map(|()| answering_port(ip));
+    // The native route limits ports, the other ones destinations too.
+    let mechanisms: &[_] = if cfg!(target_os = "macos") {
+        &[("sandbox-exec", ip.to_string())]
+    } else {
+        &[("native", "*".to_string()), ("namespaced", ip.to_string())]
+    };
+    for (mechanism, host) in mechanisms {
         let setup = Setup::new(&format!(
             r#"workers "split" control="a"
     tool "a" {{}}
     tool "b" {{ network {{ allow host="{host}" port={first} argument=#false }} }}
     tool "c" {{ network {{ allow host="{host}" port={second} argument=#false }} }}"#
         ));
-        if !setup.mechanisms_of(&[mechanism]).contains(&mechanism) {
+        if !setup.mechanisms_of(&[mechanism]).contains(mechanism) {
             continue;
         }
         let mut session = setup.start(mechanism, &[]);
@@ -1094,19 +1115,38 @@ fn each_process_connects_only_to_where_its_tool_may() {
         ] {
             let (_, said) = session.call(tool, &dial(SocketAddr::new(ip, port)));
             assert_eq!(said == "ok", reached, "{mechanism}: {tool} {port}: {said}");
-            if mechanism == "native" && !reached {
+            if !reached && (*mechanism == "native" || tool == "a" && cfg!(target_os = "macos")) {
                 assert_eq!(said, "PermissionError");
             }
         }
         // The same port of a machine that the tool may not reach.
         let elsewhere = SocketAddr::from(([198, 51, 100, 7], first));
-        if mechanism == "namespaced" {
+        if *mechanism != "native" {
             assert_ne!(session.call("b", &dial(elsewhere)).1, "ok");
+        }
+        if *mechanism == "sandbox-exec" {
+            // The way around the proxy is closed.
+            let past = dial(SocketAddr::new(ip, first)).replace("dial", "dial_past");
+            assert_eq!(session.call("b", &past).1, "PermissionError");
+            // So is the proxy of another process.
+            let proxies = ["b", "c"].map(|tool| session.call(tool, r#""op":"proxy""#).1);
+            assert_ne!(proxies[0], proxies[1]);
+            for (tool, other) in [("a", 0), ("b", 1), ("c", 0)] {
+                let other = dial(&proxies[other]).replace("dial", "dial_past");
+                assert_eq!(session.call(tool, &other).1, "PermissionError", "{tool}");
+            }
+            // And UDP, which gets out of a process without a sandbox.
+            let to = probe.local_addr().unwrap();
+            assert_eq!(setup.say_outside(&format!("datagram {to}")), "ok");
+            for tool in ["a", "b", "c"] {
+                let sent = dial(to).replace("dial", "datagram");
+                assert_eq!(session.call(tool, &sent).1, "PermissionError", "{tool}");
+            }
         }
         let end = session.finish();
         assert!(end.success, "{mechanism}: {}", end.stderr);
         assert_eq!(end.statuses(), ["a exited", "b exited", "c exited"]);
-        if mechanism == "namespaced" {
+        if *mechanism != "native" {
             let found = |event: &str, worker: &str, address: SocketAddr| {
                 let parts = [
                     format!(r#""event_type":"{event}""#),
@@ -1129,7 +1169,164 @@ fn each_process_connects_only_to_where_its_tool_may() {
                 );
             }
         }
+        if *mechanism == "sandbox-exec" {
+            let numbers = r#""connect_proxy":{"proxy_lost":false,"stats":{"accepted":1,"#;
+            assert_eq!(end.report.matches(numbers).count(), 2, "{}", end.report);
+        }
     }
+}
+
+/// One process for all tools connects to where any of them may, and no
+/// further.
+#[cfg(target_os = "macos")]
+#[test]
+fn one_process_for_all_tools_connects_only_to_where_they_may() {
+    use std::net::SocketAddr;
+    let Some(probe) = outer_socket() else {
+        return common::skip_e2e_test("no route for an IPv4 address");
+    };
+    let to = probe.local_addr().unwrap();
+    let [open, closed] = [(); 2].map(|()| SocketAddr::new(to.ip(), answering_port(to.ip())));
+    let network = format!(
+        r#"network {{ allow host="{}" port={} argument=#false }}"#,
+        open.ip(),
+        open.port()
+    );
+    let same = ["a", "b", "c"].map(|tool| format!("    tool \"{tool}\" {{ {network} }}"));
+    let shared = format!(
+        r#"workers "shared"
+    tool "a" {{}}
+    tool "b" {{ {network} }}
+    tool "c" {{}}"#
+    );
+    for server in [same.join("\n"), shared] {
+        let setup = Setup::new(&server);
+        let mut session = setup.start(MECHANISMS.1[0], &[]);
+        session.handshake().unwrap();
+        for (op, address, expected) in [
+            ("dial", open, "ok"),
+            ("dial", closed, "status 403"),
+            ("dial_past", open, "PermissionError"),
+            ("dial_past", closed, "PermissionError"),
+            ("datagram", to, "PermissionError"),
+        ] {
+            let (_, said) = session.call("a", &dial(address).replace("dial", op));
+            assert_eq!(said, expected, "{server}: {op} {address}");
+        }
+        let end = session.finish();
+        assert!(end.success, "{}", end.stderr);
+        assert_eq!(end.statuses().len(), 1, "{}", end.report);
+    }
+}
+
+/// A port of this machine is reached without the proxy, which does not go
+/// there.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_process_with_a_proxy_still_reaches_the_ports_of_this_machine_it_may() {
+    let ip = std::net::Ipv4Addr::LOCALHOST.into();
+    let port = answering_port(ip);
+    let address = std::net::SocketAddr::new(ip, port);
+    let setup = Setup::new(&format!(
+        r#"workers "split" control="a"
+    tool "a" {{ network {{ allow host="192.0.2.1" argument=#false }} }}
+    tool "b" {{ network {{
+        allow host="192.0.2.1" argument=#false
+        allow host="localhost" port={port} argument=#false
+    }} }}"#
+    ));
+    let mut session = setup.start(MECHANISMS.1[0], &[]);
+    session.handshake().unwrap();
+    let past = dial(address).replace("dial", "dial_past");
+    assert_eq!(session.call("a", &past).1, "PermissionError");
+    assert_eq!(session.call("b", &past).1, "ok");
+    for tool in ["a", "b"] {
+        assert_eq!(session.call(tool, &dial(address)).1, "status 403");
+    }
+    let end = session.finish();
+    assert!(end.success, "{}", end.stderr);
+}
+
+/// `*` and host names do not stand for a private address, which may be a
+/// service of the local network that nobody thought of. A rule that names the
+/// address opens it, also beside a `*` with a port. A `*` for every port takes
+/// the place of all other rules, so beside it the address stays closed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_private_address_is_reached_only_where_a_rule_names_it() {
+    let ip = outer_socket().map(|probe| probe.local_addr().unwrap().ip());
+    let Some(std::net::IpAddr::V4(ip)) = ip.filter(|ip| match ip {
+        std::net::IpAddr::V4(ip) => ip.is_private(),
+        std::net::IpAddr::V6(_) => false,
+    }) else {
+        return common::skip_e2e_test("no private IPv4 address");
+    };
+    let port = answering_port(ip.into());
+    let address = dial(std::net::SocketAddr::new(ip.into(), port));
+    for (everything, named) in [
+        (
+            format!(r#"allow host="*" port={port} argument=#false"#),
+            "ok",
+        ),
+        (
+            r#"allow host="*" argument=#false; deny host="a.test""#.to_string(),
+            "status 403",
+        ),
+    ] {
+        let setup = Setup::new(&format!(
+            r#"workers "split" control="a"
+    tool "a" {{}}
+    tool "b" {{ network {{ {everything} }} }}
+    tool "c" {{ network {{ {everything}; allow cidr="{ip}/32" port={port} argument=#false }} }}"#
+        ));
+        let mut session = setup.start(MECHANISMS.1[0], &[]);
+        session.handshake().unwrap();
+        assert_eq!(session.call("b", &address).1, "status 403", "{everything}");
+        assert_eq!(session.call("c", &address).1, named, "{everything}");
+        let end = session.finish();
+        assert!(end.success, "{}", end.stderr);
+    }
+}
+
+/// A port of this machine is open on all loopback addresses, and the proxy is
+/// not asked, so a `deny` for one of them stops the launch. Where every
+/// destination is allowed but for the `deny`, the port stays closed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_deny_for_this_machine_is_not_lost_beside_its_port() {
+    let ip = std::net::Ipv4Addr::LOCALHOST.into();
+    let port = answering_port(ip);
+    let with = |network: &str| {
+        Setup::new(&format!(
+            r#"workers "split" control="a"
+    tool "a" {{ filesystem {{ allow "DIR/a" mode="write" argument=#false }} }}
+    tool "b" {{ network {{
+        {network}
+        allow host="localhost" port={port} argument=#false
+        deny cidr="127.0.0.0/8"
+    }} }}"#
+        ))
+    };
+    for network in ["", r#"allow host="192.0.2.1" argument=#false"#] {
+        let setup = with(network);
+        let mut session = setup.start(MECHANISMS.1[0], &["mark"]);
+        assert!(session.handshake().is_none(), "{network}");
+        let end = session.finish();
+        assert!(!end.success);
+        for part in ["worker 'b' ", "127.0.0.0/8", "all loopback addresses"] {
+            assert!(end.stderr.contains(part), "{network}: {}", end.stderr);
+        }
+        assert!(!setup.root.join("a/started").exists(), "{network}");
+    }
+    let setup = with(r#"allow host="*" argument=#false"#);
+    let mut session = setup.start(MECHANISMS.1[0], &[]);
+    session.handshake().unwrap();
+    let address = std::net::SocketAddr::new(ip, port);
+    let past = dial(address).replace("dial", "dial_past");
+    assert_eq!(session.call("b", &past).1, "PermissionError");
+    assert_eq!(session.call("b", &dial(address)).1, "status 403");
+    let end = session.finish();
+    assert!(end.success, "{}", end.stderr);
 }
 
 /// Nothing answers at the address, so a process that may connect waits in
@@ -1306,10 +1503,12 @@ fn a_network_rule_that_cannot_be_kept_stops_the_launch() {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_deny_beside_an_open_port_is_kept_or_stops_the_launch() {
-    let Some(peer) = peer() else {
-        return;
+    let Some(probe) = outer_socket() else {
+        return common::skip_e2e_test("no route for an IPv4 address");
     };
-    let (ip, port) = (peer.ip(), peer.port());
+    let ip = probe.local_addr().unwrap().ip();
+    let port = answering_port(ip);
+    let peer = std::net::SocketAddr::new(ip, port);
     let setup = Setup::new(&format!(
         r#"workers "split" control="a"
     tool "a" {{ filesystem {{ allow "DIR/a" mode="write" argument=#false }} }}

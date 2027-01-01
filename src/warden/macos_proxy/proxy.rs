@@ -35,6 +35,12 @@
 //!
 //! The payload is never inspected: after `200 Connection Established`
 //! the two sockets splice raw bytes both ways.
+//!
+//! A program that follows `http_proxy` sends a plain `http://` request to the
+//! proxy itself, as `GET http://host/path`. The authority of that URL is
+//! judged in the same way. The request then goes on as the destination's own
+//! server expects it ([`origin_request`]), up to the end of its [`Body`], and
+//! the answer is spliced.
 
 use std::io;
 use std::net::IpAddr;
@@ -58,7 +64,7 @@ use super::{
 /// Counters the report's `proxy_stats` block carries.
 #[derive(Default)]
 pub(crate) struct ProxyStats {
-    /// CONNECT flows allowed and established.
+    /// Flows allowed and established.
     pub accepted: AtomicU64,
     /// Refused at the name layer (`deny host=`/`deny cidr=` on the
     /// authority name, or `deny_all_others` with no covering allow).
@@ -70,7 +76,7 @@ pub(crate) struct ProxyStats {
     pub denied_protected: AtomicU64,
     /// Missing/wrong `Proxy-Authorization`.
     pub denied_auth: AtomicU64,
-    /// Non-CONNECT requests.
+    /// Neither `CONNECT` nor a request for an `http://` URL.
     pub rejected_method: AtomicU64,
     /// Malformed request head or authority.
     pub rejected_head: AtomicU64,
@@ -89,7 +95,7 @@ pub(crate) struct ProxyStats {
     /// closed sockets with no response, counted separately from
     /// policy refusals.
     pub rejected_saturated: AtomicU64,
-    /// Currently open CONNECT tunnels.
+    /// Currently open flows.
     pub active: AtomicUsize,
     pub bytes_to_workload: AtomicU64,
     pub bytes_from_workload: AtomicU64,
@@ -151,12 +157,26 @@ impl ConnectProxy {
     /// Handler tasks live in a [`HandlerSet`] that aborts them when
     /// this future is dropped or the loop exits — no relay outlives
     /// the supervisor's proxy-loss shutdown.
+    #[cfg(target_os = "macos")]
     pub async fn run(self: Arc<Self>) {
+        self.run_until(std::future::pending()).await;
+    }
+
+    /// [`Self::run`] until `stop`. When it returns, every handler has ended.
+    pub async fn run_until(self: Arc<Self>, stop: impl Future<Output = ()>) {
         let mut handlers = HandlerSet::default();
+        tokio::pin!(stop);
         loop {
             // Reap finished handlers so the JoinSet stays small.
             while handlers.0.try_join_next().is_some() {}
-            match self.listener.accept().await {
+            let accepted = tokio::select! {
+                accepted = self.listener.accept() => accepted,
+                () = &mut stop => {
+                    handlers.shutdown().await;
+                    return;
+                }
+            };
+            match accepted {
                 Ok((stream, _peer)) => {
                     let Ok(permit) = self.handshake.clone().try_acquire_owned() else {
                         self.stats
@@ -212,7 +232,9 @@ impl ConnectProxy {
                 return;
             }
         };
-        if !method.eq_ignore_ascii_case("connect") {
+        let connect = method.eq_ignore_ascii_case("connect");
+        let url = http_url(target);
+        if !connect && url.is_none() {
             self.stats.rejected_method.fetch_add(1, Ordering::Relaxed);
             let _ = inbound.write_all(RESPONSE_405).await;
             return;
@@ -222,7 +244,21 @@ impl ConnectProxy {
             let _ = inbound.write_all(RESPONSE_407).await;
             return;
         }
-        let (host, port) = match parse_connect_target(target) {
+        // What the destination gets before anything else, if not a tunnel.
+        let parsed = match url {
+            Some((authority, path)) if !connect => {
+                parse_http_authority(authority).and_then(|dest| {
+                    let (request, body) = origin_request(&head, authority, path)?;
+                    Ok((dest, Some(request), body))
+                })
+            }
+            _ => parse_connect_target(target).map(|dest| (dest, None, Body::Tunnel)),
+        };
+        let parsed = parsed.and_then(|(dest, request, mut body)| {
+            let early = body.part_of(&early).map_err(|_| ())?;
+            Ok((dest, request, body, early))
+        });
+        let ((host, port), request, body, early) = match parsed {
             Ok(v) => v,
             Err(()) => {
                 self.stats.rejected_head.fetch_add(1, Ordering::Relaxed);
@@ -295,13 +331,18 @@ impl ConnectProxy {
             let _ = inbound.write_all(RESPONSE_502).await;
             return;
         };
-        if inbound.write_all(RESPONSE_200).await.is_err() {
+        let begun = match &request {
+            Some(request) => outbound.write_all(request).await,
+            None => inbound.write_all(RESPONSE_200).await,
+        };
+        if begun.is_err() {
             return;
         }
+        let sent = request.map_or(0, |request| request.len()) + early.len();
         // Bytes the client already pipelined after the request head
         // (a TLS ClientHello is commonly in the same flight) forward
         // before the splice — never inspected, just relayed.
-        if !early.is_empty() && outbound.write_all(&early).await.is_err() {
+        if !early.is_empty() && outbound.write_all(early).await.is_err() {
             return;
         }
         // The flow established — the allowed record lands now so it
@@ -315,18 +356,11 @@ impl ConnectProxy {
         );
         self.stats.accepted.fetch_add(1, Ordering::Relaxed);
         self.stats.active.fetch_add(1, Ordering::Relaxed);
-        match relay_bounded(&mut inbound, &mut outbound).await {
-            Ok((to_peer, from_peer)) => {
-                self.stats
-                    .bytes_to_workload
-                    .fetch_add(from_peer, Ordering::Relaxed);
-                self.stats
-                    .bytes_from_workload
-                    .fetch_add(to_peer, Ordering::Relaxed);
-            }
-            Err(e) => {
-                tracing::debug!(dest = %cand.ip, port, "CONNECT tunnel ended with error: {e}");
-            }
+        self.stats
+            .bytes_from_workload
+            .fetch_add(sent as u64, Ordering::Relaxed);
+        if let Err(e) = relay_bounded(&mut inbound, &mut outbound, body, &self.stats).await {
+            tracing::debug!(dest = %cand.ip, port, "CONNECT tunnel ended with error: {e}");
         }
         self.stats.active.fetch_sub(1, Ordering::Relaxed);
     }
@@ -552,10 +586,16 @@ const RELAY_BUF: usize = 16 * 1024;
 /// a peer that stops draining cannot hold the tunnel past the
 /// absolute deadline. Both timers ending the relay count as a clean
 /// close, not an error: the tunnel is torn down, nothing is answered
-/// to the client. Returns `(workload→peer bytes, peer→workload bytes)`.
-async fn relay_bounded(a: &mut TcpStream, b: &mut TcpStream) -> io::Result<(u64, u64)> {
-    let mut to_peer = 0u64;
-    let mut from_peer = 0u64;
+/// to the client. `a` is the workload; what it sends after the end of
+/// `body` is read, so that the answer is not lost, and dropped. The bytes
+/// are counted as they pass: a tunnel can also end with an error, or with
+/// the whole proxy.
+async fn relay_bounded(
+    a: &mut TcpStream,
+    b: &mut TcpStream,
+    mut body: Body,
+    stats: &ProxyStats,
+) -> io::Result<()> {
     let mut buf_a = vec![0u8; RELAY_BUF];
     let mut buf_b = vec![0u8; RELAY_BUF];
     let mut a_open = true;
@@ -572,20 +612,26 @@ async fn relay_bounded(a: &mut TcpStream, b: &mut TcpStream) -> io::Result<(u64,
                     a_open = false;
                     let _ = b.shutdown().await;
                     if !b_open {
-                        return Ok((to_peer, from_peer));
+                        return Ok(());
                     }
                 }
                 Ok(n) => {
+                    let part = body.part_of(&buf_a[..n])?;
+                    if part.is_empty() {
+                        continue;
+                    }
                     match tokio::time::timeout_at(
                         lifetime_deadline,
-                        b.write_all(&buf_a[..n]),
+                        b.write_all(part),
                     )
                     .await
                     {
                         Ok(res) => res?,
-                        Err(_) => return Ok((to_peer, from_peer)),
+                        Err(_) => return Ok(()),
                     }
-                    to_peer += n as u64;
+                    stats
+                        .bytes_from_workload
+                        .fetch_add(part.len() as u64, Ordering::Relaxed);
                     idle.as_mut().reset(tokio::time::Instant::now() + RELAY_IDLE);
                 }
                 Err(e) => return Err(e),
@@ -595,7 +641,7 @@ async fn relay_bounded(a: &mut TcpStream, b: &mut TcpStream) -> io::Result<(u64,
                     b_open = false;
                     let _ = a.shutdown().await;
                     if !a_open {
-                        return Ok((to_peer, from_peer));
+                        return Ok(());
                     }
                 }
                 Ok(n) => {
@@ -606,16 +652,97 @@ async fn relay_bounded(a: &mut TcpStream, b: &mut TcpStream) -> io::Result<(u64,
                     .await
                     {
                         Ok(res) => res?,
-                        Err(_) => return Ok((to_peer, from_peer)),
+                        Err(_) => return Ok(()),
                     }
-                    from_peer += n as u64;
+                    stats
+                        .bytes_to_workload
+                        .fetch_add(n as u64, Ordering::Relaxed);
                     idle.as_mut().reset(tokio::time::Instant::now() + RELAY_IDLE);
                 }
                 Err(e) => return Err(e),
             },
-            () = &mut idle => return Ok((to_peer, from_peer)),
-            () = &mut lifetime => return Ok((to_peer, from_peer)),
+            () = &mut idle => return Ok(()),
+            () = &mut lifetime => return Ok(()),
         }
+    }
+}
+
+/// What is still to come of what the workload sends to one destination. A
+/// tunnel has no end. A plain request has one: the next request on the
+/// connection carries the credential of the proxy, and may be for another
+/// destination.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Body {
+    Tunnel,
+    /// This many bytes.
+    Length(u64),
+    // The rest are places in a chunked body; the number is the size of the
+    // chunk.
+    Size(Option<u64>),
+    Extension(u64),
+    SizeEnd(u64),
+    Data(u64),
+    DataEnd,
+    DataEndLf,
+    LastEnd,
+    LastEndLf,
+}
+
+impl Body {
+    /// The body that the fields of a request announce. Refused is whatever a
+    /// server could read in another way.
+    fn announced(fields: &[(&str, &str)], version: &str) -> Result<Self, ()> {
+        let all = |name: &str| {
+            let fields = fields.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name));
+            fields.map(|(_, value)| *value).collect::<Vec<_>>()
+        };
+        match (&all("transfer-encoding")[..], &all("content-length")[..]) {
+            ([], []) => Ok(Self::Length(0)),
+            ([], [length]) if length.bytes().all(|b| b.is_ascii_digit()) => {
+                length.parse().map(Self::Length).map_err(|_| ())
+            }
+            ([coding], []) if coding.eq_ignore_ascii_case("chunked") && version == "HTTP/1.1" => {
+                Ok(Self::Size(None))
+            }
+            _ => Err(()),
+        }
+    }
+
+    /// The bytes at the start of `next` that belong to it. A chunked body with
+    /// trailer fields is an error, like a malformed one: they would have to be
+    /// searched for the credential.
+    fn part_of<'a>(&mut self, next: &'a [u8]) -> io::Result<&'a [u8]> {
+        let mut at = 0;
+        while at < next.len() {
+            let rest = (next.len() - at) as u64;
+            let byte = next[at];
+            let (taken, then) = match (*self, byte) {
+                (Self::Tunnel, _) => return Ok(next),
+                (Self::Length(0), _) => break,
+                (Self::Length(left), _) => (left.min(rest), Self::Length(left - left.min(rest))),
+                (Self::Data(left), _) if left > rest => (rest, Self::Data(left - rest)),
+                (Self::Data(left), _) => (left, Self::DataEnd),
+                (Self::DataEnd, b'\r') => (1, Self::DataEndLf),
+                (Self::DataEndLf, b'\n') => (1, Self::Size(None)),
+                (Self::Size(Some(size)), b';') => (1, Self::Extension(size)),
+                (Self::Size(Some(size)) | Self::Extension(size), b'\r') => (1, Self::SizeEnd(size)),
+                (Self::Extension(_), b'\t' | b' '..=b'~' | 0x80..) => (1, *self),
+                (Self::SizeEnd(0), b'\n') => (1, Self::LastEnd),
+                (Self::SizeEnd(size), b'\n') => (1, Self::Data(size)),
+                (Self::LastEnd, b'\r') => (1, Self::LastEndLf),
+                (Self::LastEndLf, b'\n') => (1, Self::Length(0)),
+                (Self::Size(size), _) => {
+                    let digit = char::from(byte).to_digit(16).map(u64::from);
+                    let size = size.unwrap_or(0).checked_mul(16).zip(digit);
+                    let size = size.ok_or(io::ErrorKind::InvalidData)?;
+                    (1, Self::Size(Some(size.0 + size.1)))
+                }
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            };
+            at += taken as usize;
+            *self = then;
+        }
+        Ok(&next[..at])
     }
 }
 
@@ -746,6 +873,91 @@ fn parse_connect_target(target: &str) -> Result<(ConnectHost, u16), ()> {
     Ok((ConnectHost::Name(host), port))
 }
 
+/// `http://authority/path` → (authority, the rest), for any other target
+/// `None`.
+fn http_url(target: &str) -> Option<(&str, &str)> {
+    const SCHEME: &str = "http://";
+    let scheme = target.get(..SCHEME.len())?;
+    if !scheme.eq_ignore_ascii_case(SCHEME) {
+        return None;
+    }
+    let rest = &target[SCHEME.len()..];
+    Some(rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len())))
+}
+
+/// The authority of an `http://` URL: as for `CONNECT`, but port 80 may be
+/// left out.
+fn parse_http_authority(authority: &str) -> Result<(ConnectHost, u16), ()> {
+    let has_port = match authority.strip_prefix('[') {
+        Some(rest) => !rest.ends_with(']'),
+        None => authority.contains(':'),
+    };
+    if has_port {
+        parse_connect_target(authority)
+    } else {
+        parse_connect_target(&format!("{authority}:80"))
+    }
+}
+
+/// The head of a request to the proxy as the destination's server gets it:
+/// the URL without its authority, which becomes `Host`, and without what
+/// concerns only the connection to the proxy, its credential above all. The
+/// server is asked to close after its answer, because nothing more is passed
+/// on to it than this request, which ends with the [`Body`].
+fn origin_request(head: &[u8], authority: &str, path: &str) -> Result<(Vec<u8>, Body), ()> {
+    let text = std::str::from_utf8(head).map_err(|_| ())?;
+    let mut lines = text.strip_suffix("\r\n\r\n").ok_or(())?.split("\r\n");
+    let mut first = lines.next().ok_or(())?.split_whitespace();
+    let (method, version) = (first.next().ok_or(())?, first.nth(1).ok_or(())?);
+    if path.contains('#') || first.next().is_some() {
+        return Err(());
+    }
+    let fields = lines
+        .map(|line| {
+            let (name, value) = line.split_once(':').ok_or(())?;
+            // Some servers take a bare CR or LF for the end of a line, and a
+            // line that begins with a blank for more of the one before.
+            let odd = |c: char| c.is_whitespace() || c.is_control();
+            if name.is_empty() || name.contains(odd) || value.contains(['\r', '\n', '\0']) {
+                return Err(());
+            }
+            Ok((name, value.trim()))
+        })
+        .collect::<Result<Vec<_>, ()>>()?;
+    let body = Body::announced(&fields, version)?;
+    let is = |name: &str, other: &str| name.eq_ignore_ascii_case(other);
+    let for_proxy = |name: &str| {
+        const ALWAYS: [&str; 6] = [
+            "host",
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "proxy-authorization",
+            "upgrade",
+        ];
+        ALWAYS.iter().any(|other| is(name, other))
+            || fields
+                .iter()
+                .filter(|(field, _)| is(field, "connection"))
+                .flat_map(|(_, value)| value.split(','))
+                // What says how long the body is always goes along.
+                .any(|named| {
+                    is(name, named.trim())
+                        && !is(name, "content-length")
+                        && !is(name, "transfer-encoding")
+                })
+    };
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    let mut request = format!("{method} {slash}{path} {version}\r\nHost: {authority}\r\n");
+    for (name, value) in &fields {
+        if !for_proxy(name) {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    Ok((request.into_bytes(), body))
+}
+
 /// Resolve an allowed name through the host resolver (the proxy runs
 /// outside the sandbox) into the deduplicated IP set the dial will
 /// try, keeping the resolver's preference order (RFC 6724 — sorting
@@ -865,6 +1077,127 @@ mod tests {
         let (m, t) = parse_request_line(head).unwrap();
         assert_eq!(m, "CONNECT");
         assert_eq!(t, "example.com:443");
+    }
+
+    #[test]
+    fn only_an_http_url_is_taken_apart() {
+        for (target, parts) in [
+            ("http://a.test/x?y", Some(("a.test", "/x?y"))),
+            ("HTTP://a.test:8080", Some(("a.test:8080", ""))),
+            ("http://a.test?y", Some(("a.test", "?y"))),
+            ("http://[::1]/", Some(("[::1]", "/"))),
+            ("https://a.test/", None),
+            ("/x", None),
+            ("a.test:80", None),
+            ("http:/é", None),
+        ] {
+            assert_eq!(http_url(target), parts, "{target}");
+        }
+        for (authority, port) in [
+            ("a.test", 80),
+            ("a.test:8080", 8080),
+            ("192.0.2.1", 80),
+            ("[2001:db8::1]", 80),
+            ("[2001:db8::1]:81", 81),
+        ] {
+            assert_eq!(parse_http_authority(authority).unwrap().1, port);
+        }
+        for wrong in ["", "u@a.test", "a.test:", "a.test:0", "[a.test]", "[::1"] {
+            assert!(parse_http_authority(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_request_goes_on_without_what_is_for_the_proxy() {
+        let origin = |head: &str, path: &str| {
+            origin_request(head.as_bytes(), "a.test", path)
+                .map(|(request, _)| String::from_utf8(request).unwrap())
+        };
+        let head = "POST http://a.test/x HTTP/1.1\r\nHOST: other.test\r\n\
+                    Proxy-Authorization: Basic c2VjcmV0\r\nproxy-connection: keep-alive\r\n\
+                    Connection: keep-alive, X-Hop, Content-Length\r\nx-hop: 1\r\n\
+                    Accept:*/*\r\nContent-Length: 2\r\n\r\n";
+        assert_eq!(
+            origin(head, "/x").unwrap(),
+            "POST /x HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\n\
+             Content-Length: 2\r\nConnection: close\r\n\r\n"
+        );
+        let bare = "GET http://a.test?y HTTP/1.0\r\n\r\n";
+        assert!(origin(bare, "?y").unwrap().starts_with("GET /?y HTTP/1.0"));
+        assert!(origin(bare, "/#y").is_err());
+        for line in [
+            "X: a\nProxy-Authorization: Basic c2VjcmV0",
+            "X: a\r\n folded: b",
+            "X : a",
+            ": a",
+            "no colon",
+        ] {
+            let head = format!("GET http://a.test/ HTTP/1.1\r\n{line}\r\n\r\n");
+            assert!(origin(&head, "/").is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_unambiguous_body_is_announced() {
+        let announced = |fields: &[(&str, &str)]| Body::announced(fields, "HTTP/1.1");
+        let chunked = ("Transfer-Encoding", "Chunked");
+        assert_eq!(announced(&[("Accept", "*/*")]), Ok(Body::Length(0)));
+        assert_eq!(announced(&[("content-length", "12")]), Ok(Body::Length(12)));
+        assert_eq!(announced(&[chunked]), Ok(Body::Size(None)));
+        assert!(Body::announced(&[chunked], "HTTP/1.0").is_err());
+        for fields in [
+            &[chunked, ("Content-Length", "4")][..],
+            &[chunked, chunked],
+            &[("Transfer-Encoding", "gzip, chunked")],
+            &[("Transfer-Encoding", "")],
+            &[("Content-Length", "4"), ("Content-Length", "5")],
+            &[("Content-Length", "4, 4")],
+            &[("Content-Length", "+4")],
+            &[("Content-Length", "")],
+            &[("Content-Length", "18446744073709551616")],
+        ] {
+            assert!(announced(fields).is_err(), "{fields:?}");
+        }
+    }
+
+    /// Wherever the bytes are divided, the same ones belong to the body.
+    #[test]
+    fn a_body_ends_where_it_says() {
+        let chunked = Body::Size(None);
+        for (body, own) in [
+            (Body::Length(0), ""),
+            (Body::Length(4), "body"),
+            (chunked, "0\r\n\r\n"),
+            (
+                chunked,
+                "4\r\nbody\r\n00A;x=\"y\"\r\n0\r\n\r\n01234\r\n000;z\r\n\r\n",
+            ),
+        ] {
+            let sent = format!("{own}GET / HTTP/1.1\r\n\r\n");
+            for size in 1..=sent.len() {
+                let mut body = body;
+                let parts = sent.as_bytes().chunks(size);
+                let parts: Vec<_> = parts.flat_map(|p| body.part_of(p).unwrap()).collect();
+                assert_eq!(parts.len(), own.len(), "{own:?} by {size}");
+                assert_eq!(body, Body::Length(0));
+            }
+        }
+        for wrong in [
+            "\r\n",
+            ";x\r\n",
+            "g\r\n",
+            "4 \r\n",
+            "4\nbody",
+            "4\r\nbodyX",
+            "4;x\ny",
+            "0\r\nProxy-Authorization: Basic c2VjcmV0\r\n\r\n",
+            "10000000000000000\r\n",
+        ] {
+            let mut body = chunked;
+            assert!(body.part_of(wrong.as_bytes()).is_err(), "{wrong:?}");
+        }
+        let any = b"\x16\x03 anything\r\n\r\nGET";
+        assert_eq!(Body::Tunnel.part_of(any).unwrap(), any);
     }
 
     #[test]

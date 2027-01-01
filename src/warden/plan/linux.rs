@@ -726,6 +726,7 @@ pub(crate) fn os_limitations(
 /// the `linux-native` row of [`crate::enforcement::capability`] so the
 /// plan, the launch report, and the capability matrix can never diverge.
 pub(crate) fn os_egress_layer_status(
+    _policy: &Policy,
     _mechanism: WindowsNativeMechanism,
 ) -> (EgressLayerStatus, EgressLayerStatus) {
     crate::enforcement::capability::LINUX_NATIVE.egress_status()

@@ -48,22 +48,10 @@ pub(crate) fn refusal(worker: &Policy, target: &ExecutionTarget) -> Option<Strin
         (TargetOs::MacOs, _) => match (listens, closed) {
             (true, true) => Some(only_when_open("")),
             (true, false) if excepts => Some(only_when_open(" and no 'deny'")),
-            (false, false) if excepts => Some(
-                "cannot be kept from single destinations on macOS by this build yet; remove the \
-                 'deny', or list what it may reach"
-                    .to_string(),
-            ),
             (false, true) => {
                 let rules = outbound.egress_rules();
-                if let Some(reason) = local_port_denied(outbound, &rules) {
-                    return Some(reason);
-                }
-                let beyond = rules.iter().find(|r| r.allow && !is_local_port(r))?;
-                Some(format!(
-                    "cannot be limited to '{}' on macOS by this build yet; only a port of this \
-                     machine ('allow host=\"localhost\" port=8080') can be allowed by itself",
-                    beyond.describe()
-                ))
+                let refused = rules.iter().filter(|r| r.allow).find_map(macos_rule);
+                refused.or_else(|| local_port_denied(outbound, &rules))
             }
             _ => None,
         },
@@ -78,12 +66,59 @@ fn no_listener(mechanism: &str) -> String {
     )
 }
 
-/// `sandbox-exec` opens a port on all loopback addresses or on none, so a
-/// `deny` for one of them, or for the name, would be lost.
-fn local_port_denied(outbound: &OutboundPolicy, rules: &[EgressRule]) -> Option<String> {
-    let allow = rules
+/// Why a process on macOS cannot be given `rule`, an `allow`, by itself.
+fn macos_rule(rule: &EgressRule) -> Option<String> {
+    if matches!(rule.dest, EgressDest::Unix(_)) || is_local_port(rule) {
+        return None;
+    }
+    if rule.proto.covers(EgressProto::Udp) {
+        return Some(format!(
+            "cannot be allowed '{}' on macOS, which limits destinations only for TCP; leave \
+             'proto' out",
+            rule.describe()
+        ));
+    }
+    // The proxy does not go there, and the sandbox needs a port.
+    let on_this_machine = match &rule.dest {
+        EgressDest::Host(name) => {
+            name == "localhost"
+                || name
+                    .parse()
+                    .is_ok_and(|address| host::is_protected_dest(&address))
+        }
+        EgressDest::Cidr(range) => host::cidr_is_protected(range),
+        EgressDest::Unix(_) => false,
+    };
+    on_this_machine.then(|| {
+        format!(
+            "cannot be allowed '{}' on macOS: of addresses that belong to one machine or its \
+             link, only a port of this machine can be allowed, as in 'allow host=\"localhost\" \
+             port=8080'",
+            rule.describe()
+        )
+    })
+}
+
+/// Whether the process of `worker`, a policy that [`refusal`] has nothing
+/// against on macOS, needs the CONNECT proxy there: `sandbox-exec` can open
+/// the network, close it, or open ports of this machine.
+#[cfg(any(test, not(target_os = "linux")))]
+pub(crate) fn needs_proxy(worker: &Policy) -> bool {
+    let outbound = &worker.network.outbound;
+    if !outbound.deny_all_others {
+        return !outbound.denied_hosts.is_empty() || !outbound.denied_cidrs.is_empty();
+    }
+    let rules = outbound.egress_rules();
+    rules
         .iter()
-        .find(|r| r.allow && matches!(r.dest, EgressDest::Host(_)) && is_local_port(r))?;
+        .any(|r| r.allow && !matches!(r.dest, EgressDest::Unix(_)) && !is_local_port(r))
+}
+
+/// `sandbox-exec` opens a port on all loopback addresses or on none, and the
+/// proxy is not asked about it, so a `deny` for one of them, or for the name,
+/// would be lost.
+fn local_port_denied(outbound: &OutboundPolicy, rules: &[EgressRule]) -> Option<String> {
+    let allow = rules.iter().find(|r| r.allow && is_local_port(r))?;
     let denied = outbound.ip_layer_denies();
     let by_address = denied.iter().find(|deny| {
         ["127.0.0.0/8", "::1/128"]
@@ -103,15 +138,13 @@ fn local_port_denied(outbound: &OutboundPolicy, rules: &[EgressRule]) -> Option<
 }
 
 /// What `sandbox-exec` can allow by itself.
-fn is_local_port(rule: &EgressRule) -> bool {
+pub(crate) fn is_local_port(rule: &EgressRule) -> bool {
     match &rule.dest {
         EgressDest::Host(host) => {
             matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
                 && rule.port.is_some()
                 && rule.proto == EgressProto::Tcp
         }
-        // Refused when the policy is loaded for macOS.
-        EgressDest::Unix(_) => true,
-        EgressDest::Cidr(_) => false,
+        EgressDest::Unix(_) | EgressDest::Cidr(_) => false,
     }
 }

@@ -62,6 +62,8 @@ fn spawn_sh_with_stdout(
         guest_pid_namespace: None,
         #[cfg(target_os = "macos")]
         _tmpdir: None,
+        #[cfg(target_os = "macos")]
+        connect_proxy: None,
     }
 }
 
@@ -333,14 +335,96 @@ async fn guest_pid1_collects_adopted_workers() {
 }
 
 /// `wait_for_natural_exit` → the leader's own status; a supervision
-/// loss fails the test (these children are never namespaced).
+/// loss fails the test (these children have no egress proxy).
 async fn natural_exit(child: &mut RunningChild) -> std::process::ExitStatus {
     match child.wait_for_natural_exit().await {
         NaturalExit::Exited(status) => status.expect("natural exit status"),
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         NaturalExit::SupervisionLost(detail) => {
             panic!("unexpected supervision loss: {detail}")
         }
+    }
+}
+
+/// A process loses its only way out with its proxy, and is reported as lost.
+/// A proxy that is stopped with the process is not.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_end_of_the_connect_proxy_is_a_loss_only_while_the_process_runs() {
+    let proxy = || {
+        let ctx = EgressLaunchCtx {
+            launch_id: uuid::Uuid::now_v7(),
+            upstream: None,
+            audit: crate::audit_log::AuditLogger::to_tracing(),
+            policy_ctx: None,
+        };
+        let policy = crate::policy::Policy::default();
+        crate::warden::macos_proxy::start(&policy, ctx).unwrap().1
+    };
+    let warden = crate::warden::Warden::new(crate::policy::Policy::default());
+    let start = |script: &str| {
+        let argv = ["/bin/sh".into(), "-c".into(), script.to_string()];
+        let mut child = warden.spawn_unsandboxed_async(&argv).unwrap();
+        child.connect_proxy = Some(proxy());
+        child
+    };
+    let mut child = start("exec sleep 30");
+    child.connect_proxy.as_ref().unwrap().fail();
+    assert!(matches!(
+        child.wait_for_natural_exit().await,
+        NaturalExit::SupervisionLost(_)
+    ));
+    assert!(child.egress_proxy_lost());
+    child.kill().await.unwrap();
+
+    // Nor does a kill hide that it had ended before.
+    let mut child = start("exec sleep 30");
+    child.connect_proxy.as_ref().unwrap().fail();
+    while !child.connect_proxy.as_ref().unwrap().has_ended() {
+        tokio::task::yield_now().await;
+    }
+    child.kill().await.unwrap();
+    assert!(child.egress_proxy_lost());
+
+    let mut child = start("exec sleep 30");
+    child.kill().await.unwrap();
+    assert!(!child.egress_proxy_lost());
+
+    let mut child = start("exit 3");
+    assert_eq!(natural_exit(&mut child).await.code(), Some(3));
+    child.quiesce_proxy().await;
+    assert!(!child.egress_proxy_lost());
+}
+
+/// A kill ends the proxy too, and must not hide that it had ended before.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_kill_keeps_an_earlier_loss_of_the_namespaced_proxy() {
+    let warden = crate::warden::Warden::new(crate::policy::Policy::default());
+    for lost in [true, false] {
+        let argv = ["/bin/sh".into(), "-c".into(), "exec sleep 30".into()];
+        let mut child = warden.spawn_unsandboxed_async(&argv).unwrap();
+        let proxy = tokio::spawn(std::future::pending::<()>());
+        if lost {
+            proxy.abort();
+            while !proxy.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }
+        let proxy_lost = std::sync::Arc::default();
+        child.namespaced_report = Some(NamespacedReportSource {
+            stats: Default::default(),
+            sandbox_applied: None,
+            proxy_lost: std::sync::Arc::clone(&proxy_lost),
+        });
+        child.namespaced = Some(Box::new(NamespacedRuntime {
+            proxy,
+            tun: std::fs::File::open("/dev/null").unwrap(),
+            proxy_lost,
+            proxy_finished: false,
+        }));
+        child.kill().await.unwrap();
+        assert_eq!(child.egress_proxy_lost(), lost);
     }
 }
 

@@ -421,20 +421,21 @@ pub(crate) mod select;
 #[cfg(target_os = "linux")]
 pub mod ebpf;
 
-/// PR-11 opt-in — loopback CONNECT proxy path for macOS
-/// (`mcp-writ macos-proxy-run`): SBPL pins outbound TCP to a loopback
+/// Loopback CONNECT proxy path for macOS (`mcp-writ macos-proxy-run`, and
+/// `run` for a version 4 process with limited destinations): SBPL pins outbound TCP to a loopback
 /// listener that evaluates name+IP destination rules and dials
 /// outward itself.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[cfg_attr(target_os = "linux", allow(dead_code, unused_imports))] // its tests need only the proxy
 pub(crate) mod macos_proxy;
 
 /// Shared verdict helpers for the PR-11 command layer — `flow_gate`
 /// and `ip_eval` stay private modules; the types are the
 /// `pub(crate)` surface (Linux consumers reach them through
 /// `unotify`/`namespaced`'s own re-exports and in-warden paths).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub(crate) use flow_gate::FlowGate;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub(crate) use ip_eval::IpLayerEvaluator;
 
 /// `plan --image` records the egress correspondence table from the host
@@ -510,12 +511,14 @@ pub(crate) fn appcontainer_siblings_refusal(workers: &[(&str, &Policy)]) -> Opti
 }
 
 pub use child::{
-    ChildProcess, ChildStdin, ChildStdout, ExitObserved, NamespacedLaunchCtx, NaturalExit,
+    ChildProcess, ChildStdin, ChildStdout, EgressLaunchCtx, ExitObserved, NaturalExit,
     RunningChild, StdChild,
 };
 pub use plan::{SpawnAttempt, WardenReport};
 
 pub(crate) use child::DescendantCleanupState;
+#[cfg(unix)]
+pub(crate) use child::EGRESS_PROXY_LOST;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use child::NamespacedRuntime;
 /// What the cleanup owner ends for a guard that got SIGKILL on macOS.
@@ -726,9 +729,34 @@ impl Warden {
         self.linux_selection.as_ref().map(|s| s.to_record())
     }
 
+    /// On macOS only a process behind the CONNECT proxy has more to say
+    /// than which system it runs on.
     #[cfg(not(target_os = "linux"))]
     fn mechanism_record(&self) -> Option<crate::execution::MechanismSelection> {
-        None
+        self.uses_connect_proxy()
+            .then(|| crate::execution::MechanismSelection {
+                requested: "auto",
+                selected: Some(crate::enforcement::capability::MACOS_CONNECT_PROXY.id),
+                reason: Some(
+                    "sandbox-exec limits destinations only to ports of this machine; a proxy \
+                     judges the rest"
+                        .to_string(),
+                ),
+                missing: Vec::new(),
+                violations: Vec::new(),
+                dns_upstream: None,
+                probe: None,
+                namespaced: None,
+                connect_proxy: None,
+            })
+    }
+
+    /// Whether the process needs the loopback CONNECT proxy of macOS.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn uses_connect_proxy(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.policy.uses_isolation()
+            && crate::policy::isolation::network::needs_proxy(&self.policy)
     }
 
     /// On non-Windows hosts a non-default `windows_mechanism` cannot

@@ -531,6 +531,29 @@ fn write_mechanism(
             }),
         ),
         None => f.member("namespaced", JsonNull),
+    }?;
+    match &m.connect_proxy {
+        Some(p) => f.member(
+            "connect_proxy",
+            nojson::object(|f| {
+                f.member("proxy_lost", p.proxy_lost)?;
+                f.member(
+                    "stats",
+                    nojson::object(|f| {
+                        f.member("accepted", p.stats.accepted)?;
+                        f.member("denied", p.stats.denied)?;
+                        f.member("denied_protected", p.stats.denied_protected)?;
+                        f.member("rejected_requests", p.stats.rejected_requests)?;
+                        f.member("resolve_failed", p.stats.resolve_failed)?;
+                        f.member("dial_failed", p.stats.dial_failed)?;
+                        f.member("refused_by_limits", p.stats.refused_by_limits)?;
+                        f.member("bytes_to_workload", p.stats.bytes_to_workload)?;
+                        f.member("bytes_from_workload", p.stats.bytes_from_workload)
+                    }),
+                )
+            }),
+        ),
+        None => f.member("connect_proxy", JsonNull),
     }
 }
 

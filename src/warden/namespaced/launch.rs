@@ -30,7 +30,7 @@ use super::super::linux_spawn;
 use super::super::plan::{self, SpawnAttempt, WardenReport};
 use super::super::select::LinuxSelection;
 use super::super::{
-    NamespacedLaunchCtx, RunningChild, SpawnOptions, env_block_applies, spawn_env_pairs,
+    EgressLaunchCtx, RunningChild, SpawnOptions, env_block_applies, spawn_env_pairs,
 };
 use super::spawn::spawn_namespaced_child_tokio;
 use super::{SpawnConfig, policy_memfd};
@@ -273,7 +273,7 @@ pub(crate) async fn spawn_namespaced_attempt(
     argv: &[String],
     opts: &SpawnOptions,
     dry_run: bool,
-    ctx: &NamespacedLaunchCtx,
+    ctx: &EgressLaunchCtx,
     env_contract: Option<&EnvContractReport>,
 ) -> SpawnAttempt {
     let mut controls = plan::shared_controls(policy, opts, dry_run, false, false);
@@ -1053,8 +1053,8 @@ mod tests {
         }
     }
 
-    fn ctx() -> NamespacedLaunchCtx {
-        NamespacedLaunchCtx {
+    fn ctx() -> EgressLaunchCtx {
+        EgressLaunchCtx {
             launch_id: uuid::Uuid::new_v4(),
             upstream: None,
             audit: crate::audit_log::AuditLogger::to_tracing(),

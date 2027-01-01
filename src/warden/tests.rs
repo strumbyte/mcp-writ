@@ -257,8 +257,8 @@ async fn test_spawn_report_flags_immediate_exit() {
 
     let status = match child.wait_for_natural_exit().await {
         NaturalExit::Exited(s) => s.unwrap(),
-        #[cfg(target_os = "linux")]
-        NaturalExit::SupervisionLost(_) => panic!("namespaced supervision lost in test"),
+        #[cfg(unix)]
+        NaturalExit::SupervisionLost(_) => panic!("supervision lost in test"),
     };
     assert!(!status.success());
 }

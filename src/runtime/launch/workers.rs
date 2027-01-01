@@ -66,23 +66,23 @@ pub(super) async fn spawn(
             &exec.exe, &exec.argv, options, reason, dry_run,
         );
     }
-    // Only a launch on the namespaced route has a use for the context.
+    // Only a process with a proxy has a use for the context.
     #[cfg(target_os = "linux")]
-    let namespaced = (warden.linux_selected_mechanism()
-        == Some(crate::execution::LinuxNativeMechanism::Namespaced))
-    .then(|| crate::warden::NamespacedLaunchCtx {
+    let (proxied, upstream) = (
+        warden.linux_selected_mechanism()
+            == Some(crate::execution::LinuxNativeMechanism::Namespaced),
+        warden.linux_selection().and_then(|s| s.dns_upstream),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (proxied, upstream) = (warden.uses_connect_proxy(), None);
+    let egress = proxied.then(|| crate::warden::EgressLaunchCtx {
         launch_id: session.launch_id,
-        upstream: warden.linux_selection().and_then(|s| s.dns_upstream),
+        upstream,
         audit: audit.clone(),
         policy_ctx: session.policy.clone(),
     });
-    #[cfg(not(target_os = "linux"))]
-    let namespaced = {
-        let _ = (audit, session);
-        None
-    };
     warden
-        .spawn_child_async_exe_with_report_ctx(&exec.exe, &exec.argv, options, dry_run, namespaced)
+        .spawn_child_async_exe_with_report_ctx(&exec.exe, &exec.argv, options, dry_run, egress)
         .await
 }
 
@@ -313,9 +313,9 @@ impl LateWorkers {
         };
         // Its numbers move until the proxy is stopped, and stopping it is not
         // a loss of the proxy.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         child.refresh_proxy_state();
-        child.quiesce_namespaced_proxy().await;
+        child.quiesce_proxy().await;
         self.slot(worker, |slot| {
             if let Some(enforcement) = &mut slot.report.enforcement {
                 child.record_proxy(&mut enforcement.plan);
@@ -327,7 +327,7 @@ impl LateWorkers {
                 None,
             ),
             Some(NaturalExit::Exited(Err(e))) => (None, Some(format!("wait failed: {e}"))),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Some(NaturalExit::SupervisionLost(reason)) => (None, Some(reason.to_string())),
             None => (None, Some("stopped with the session".to_string())),
         };

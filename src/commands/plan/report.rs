@@ -330,10 +330,14 @@ pub(super) fn load_policy_check(
             ));
             return None;
         }
+        let detail = match plan.workers.len() {
+            0 | 1 => "all tools of the server run in one process".to_string(),
+            count => format!("the tools of the server run in {count} separate processes"),
+        };
         report.checks.push(check(
             "policy.isolation",
             PlanCheckStatus::Pass,
-            Some("all tools of the server run in one process".to_string()),
+            Some(detail),
         ));
     }
     Some(bound)

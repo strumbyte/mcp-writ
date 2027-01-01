@@ -885,7 +885,8 @@ pub fn generate_sbpl_for_spawn(
 /// channel; without it the profile grants unrestricted
 /// `network-outbound` (+ `network-bind` when `allow_listen` is set) and
 /// keeps the mDNSResponder lookup needed by ordinary resolution.
-/// `ConnectProxy` is the PR-11 opt-in: the only remote-TCP endpoint the
+/// `ConnectProxy` is for `macos-proxy-run`, and for a version 4 process with
+/// limited destinations: the only remote-TCP endpoint the
 /// kernel lets the workload reach is the loopback CONNECT proxy (plus
 /// any `localhost:port` rules the policy declares) — the policy's real
 /// destination rules are enforced by the proxy, not by SBPL, so
@@ -896,6 +897,18 @@ pub fn generate_sbpl_for_spawn(
 pub(super) enum EgressProfile {
     Native,
     ConnectProxy { proxy_port: u16 },
+}
+
+impl EgressProfile {
+    /// What `run` uses for `policy`, before its proxy has a port. Up to
+    /// version 3 a destination beyond this machine is refused instead.
+    pub(super) fn planned(policy: &Policy) -> Self {
+        if policy.uses_isolation() && crate::policy::isolation::network::needs_proxy(policy) {
+            Self::ConnectProxy { proxy_port: 0 }
+        } else {
+            Self::Native
+        }
+    }
 }
 
 /// Generate the SBPL profile together with the grant entries the same
@@ -1010,7 +1023,7 @@ pub(super) fn policy_refusal(policy: &Policy, opts: &SpawnOptions) -> Option<War
     sbpl_profile_for_spawn(
         policy,
         &planned_tmpdir(opts).to_string_lossy(),
-        EgressProfile::Native,
+        EgressProfile::planned(policy),
         &opts.exec_map_dirs,
         &opts.server_code,
         opts.discovery_grants.as_ref(),
@@ -1907,7 +1920,10 @@ pub(super) fn sbpl_profile_for_spawn(
             &mut grants,
             &format!("network-outbound (remote tcp \"localhost:{proxy_port}\")"),
             "connect_proxy",
-            &format!("localhost:{proxy_port}"),
+            &match proxy_port {
+                0 => "localhost (port chosen at launch)".to_string(),
+                port => format!("localhost:{port}"),
+            },
             GrantOrigin::Runtime,
         );
     }

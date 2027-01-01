@@ -39,8 +39,10 @@ use reap::{arm_child_subreaper, kill_orphan_descendants};
 use reap::{capture_frozen_descendants, kill_process_identities};
 
 pub(crate) use running::DescendantCleanupState;
+#[cfg(unix)]
+pub(crate) use running::EGRESS_PROXY_LOST;
 pub(in crate::warden) use running::RunningChildInner;
-pub use running::{ExitObserved, NamespacedLaunchCtx, NaturalExit, RunningChild};
+pub use running::{EgressLaunchCtx, ExitObserved, NaturalExit, RunningChild};
 #[cfg(target_os = "linux")]
 pub(crate) use running::{NamespacedReportSource, NamespacedRuntime};
 
