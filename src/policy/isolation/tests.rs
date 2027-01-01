@@ -487,6 +487,9 @@ fn an_address_that_a_wider_rule_does_not_open_makes_its_own_worker() {
         (range, named(r#"allow host="127.0.0.1""#), true),
         (range, named(r#"allow cidr="10.0.0.0/8""#), false),
         (any, named(r#"allow host="b.test""#), false),
+        // The proxy opens a public address for `*` too.
+        (any, named(r#"allow host="1.1.1.1""#), false),
+        (any, named(r#"allow cidr="8.8.8.0/24""#), false),
         // A `*` for every port takes the place of all other rules.
         (most, named(r#"allow cidr="10.0.0.0/8""#), false),
     ] {
@@ -515,6 +518,19 @@ fn an_address_that_a_wider_rule_does_not_open_makes_its_own_worker() {
     );
     let err = load("open_but", &text, &target(TargetOs::MacOs)).unwrap_err();
     assert!(err.contains("control=\"tool name\""), "{err}");
+    // A public one is, so its worker has the smaller permissions.
+    for wide in [any, most] {
+        let text = two(
+            r#"workers "split""#,
+            &format!("network {{ {wide} }}"),
+            r#"network { allow host="1.1.1.1" port=8080 }"#,
+        );
+        let to = target(TargetOs::MacOs);
+        let (policy, _) = load("public", &text, &to).unwrap();
+        let plan = plan_policy(&policy, &to).unwrap();
+        assert_eq!(tools(&plan), [vec!["a"], vec!["b"]], "{wide}");
+        assert!(plan.workers[1].control, "{wide}");
+    }
 }
 
 #[test]

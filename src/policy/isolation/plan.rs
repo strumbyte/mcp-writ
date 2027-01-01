@@ -598,11 +598,11 @@ fn rule_covers(outer: &EgressRule, inner: &EgressRule, os: TargetOs) -> bool {
 /// Whether `inner` can open on macOS what `outer` leaves closed, although that
 /// includes its destination. The proxy reaches a private address only if a
 /// rule names it or its range, which `*` does not, and the sandbox opens a
-/// port of this machine only for the rule that names it. An address that is
-/// not private counts too: a process more does no harm.
+/// port of this machine only for the rule that names it.
 fn opens_more_by_name(outer: &EgressRule, inner: &EgressRule) -> bool {
     let any = matches!(&outer.dest, EgressDest::Host(host) if host == "*");
-    (any && dest_cidr(&inner.dest).is_some()) || (is_local_port(inner) && !is_local_port(outer))
+    let private = || dest_cidr(&inner.dest).is_some_and(|c| host::cidr_touches_protected(&c));
+    (any && private()) || (is_local_port(inner) && !is_local_port(outer))
 }
 
 fn push_new<T: PartialEq + Clone>(list: &mut Vec<T>, items: impl IntoIterator<Item = T>) {

@@ -442,6 +442,26 @@ pub(crate) fn cidr_is_protected(range: &str) -> bool {
         .any(|protected| cidr_covers(protected, &dialed))
 }
 
+/// Whether [`endpoint_is_protected`] can hold for an address of the canonical
+/// rule `range`. An IPv6 range that embeds IPv4 addresses always counts.
+pub(crate) fn cidr_touches_protected(range: &str) -> bool {
+    const MORE_RANGES: [&str; 8] = [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "fc00::/7",
+        // IPv4-mapped, NAT64 and 6to4.
+        "::ffff:0:0/96",
+        "64:ff9b::/96",
+        "2002::/16",
+    ];
+    PROTECTED_RANGES
+        .iter()
+        .chain(&MORE_RANGES)
+        .any(|protected| cidr_intersects(protected, range))
+}
+
 /// Mask `addr` to `prefix` bits — the canonical network address of a
 /// CIDR rule.
 fn mask_cidr_addr(addr: IpAddr, prefix: u32) -> IpAddr {
@@ -1167,6 +1187,39 @@ mod tests {
             ("2001:db8::/32", false),
         ] {
             assert_eq!(cidr_is_protected(range), protected, "{range}");
+        }
+    }
+
+    #[test]
+    fn a_range_touches_protected_space_if_one_address_is_protected() {
+        for (range, touches) in [
+            ("10.9.9.9/32", true),
+            ("172.31.0.0/16", true),
+            ("192.168.1.0/24", true),
+            ("100.127.0.0/16", true),
+            ("169.254.169.254/32", true),
+            ("fd00::/8", true),
+            ("64:ff9b::a00:1/128", true),
+            ("2002:a00:1::/48", true),
+            ("0.0.0.0/0", true),
+            ("::/0", true),
+            ("8.0.0.0/6", true),
+            ("1.1.1.1/32", false),
+            ("8.8.8.0/24", false),
+            ("172.32.0.0/16", false),
+            ("100.128.0.0/16", false),
+            ("2606:4700::/32", false),
+        ] {
+            assert_eq!(cidr_touches_protected(range), touches, "{range}");
+        }
+        // No address that the proxy holds to be protected is missed.
+        let sample = |first: u8, second: u8| IpAddr::from([first, second, 1, 1]);
+        for address in (0..=255).flat_map(|a| (0..=255).map(move |b| sample(a, b))) {
+            assert_eq!(
+                cidr_touches_protected(&ip_literal_cidr(address)),
+                endpoint_is_protected(&address),
+                "{address}"
+            );
         }
     }
 
