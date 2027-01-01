@@ -14,14 +14,15 @@ impl Programs {
         let dir = crate::testutil::real_tempdir().unwrap();
         let programs = Self { dir };
         for (name, text) in [
-            ("node", "a program"),
+            ("node", "\x7fELF"),
             ("npx", "#!/usr/bin/env node\n"),
             ("split", "#! /usr/bin/env -S node --flag\n"),
             ("odd", "#!/usr/bin/env -i node\n"),
             ("own", "#!/opt/x/bin/python\n"),
             ("script", "#!/bin/sh -e\nexec node \"$0\"\n"),
             ("quoted", "#!/usr/bin/env 'node'\n"),
-            ("echo", "a program"),
+            ("echo", "\x7fELF"),
+            ("text", "exit 5\n"),
         ] {
             let path = programs.dir.path().join(name);
             std::fs::write(&path, text).unwrap();
@@ -94,6 +95,7 @@ fn a_script_is_started_without_env() {
         &["env", "A=b", "node"][..],
         &["env", "-u", "A"],
         &["env", "data"],
+        &["env", "text"],
         &["env"],
     ] {
         programs.check("/usr/bin/env", args, None);
@@ -141,6 +143,9 @@ fn a_shell_with_more_to_do_sets_the_variable_again() {
         "node 'a",
         "missing",
         "data",
+        // Only a shell runs a text that does not say what runs it.
+        "text",
+        "DIR/text a",
         "./node",
         "",
     ] {
@@ -600,4 +605,42 @@ int main(void) {
         let there = if expected == Fit::Loads { 7 } else { 0 };
         assert_eq!(status.code(), Some(there), "{name}: {status}");
     }
+}
+
+/// What lies here says nothing of the program of that name in the folder where
+/// the child is started. Python cannot ask for that, so its C library is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_in_another_folder_is_started_as_it_is() {
+    let dir = crate::testutil::real_tempdir().unwrap();
+    let library = build_for_tests(dir.path());
+    let place = |name: &str| dir.path().join(name);
+    std::fs::create_dir(place("there")).unwrap();
+    a_program(&place("task"), "#!/bin/sh\necho here\n");
+    a_program(
+        &place("there/task"),
+        "#!/usr/bin/env python3\nprint('there', end='')\n",
+    );
+    let script = r#"
+import ctypes, os
+c = ctypes.CDLL(None)
+actions = ctypes.create_string_buffer(1024)
+assert c.posix_spawn_file_actions_init(actions) == 0
+assert c.posix_spawn_file_actions_addchdir_np(actions, b"there") == 0
+strings = lambda of: (ctypes.c_char_p * (len(of) + 1))(*of, None)
+env = strings([b"=".join(pair) for pair in os.environb.items()])
+pid = ctypes.c_int()
+assert c.posix_spawn(ctypes.byref(pid), b"./task", actions, None, strings([b"task"]), env) == 0
+assert os.waitpid(pid.value, 0)[1] == 0
+"#;
+    let output = std::process::Command::new("python3")
+        .args(["-I", "-c", script])
+        .current_dir(dir.path())
+        .env("LD_PRELOAD", &library)
+        .output();
+    let Ok(output) = output else {
+        return crate::testutil::skip_unless_required("python3 is needed");
+    };
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"there");
 }

@@ -554,6 +554,18 @@ for host, port in zip(sys.argv[1::2], sys.argv[2::2]):
                 print(s.recv(9).decode() or "end")
         except OSError as e:
             print(type(e).__name__)
+for host, service, flags in [
+    ("localhost", 443, socket.AI_NUMERICHOST),
+    ("a.invalid", 443, socket.AI_NUMERICHOST),
+    ("localhost", "http", socket.AI_NUMERICSERV),
+    ("a.invalid", "http", socket.AI_NUMERICSERV),
+    ("a.invalid", "443", socket.AI_NUMERICSERV | socket.AI_CANONNAME),
+]:
+    try:
+        found = socket.getaddrinfo(host, service, type=socket.SOCK_STREAM, flags=flags)
+        print(len(found), found[0][3] != "", found[0][4][1])
+    except OSError as e:
+        print(type(e).__name__)
 "#;
         let mut program = tokio::process::Command::new("python3");
         program.args(["-I", "-c", script]);
@@ -587,6 +599,11 @@ for host, port in zip(sys.argv[1::2], sys.argv[2::2]):
                 "ConnectionResetError",
                 "!",
                 "!",
+                "gaierror",
+                "gaierror",
+                "gaierror",
+                "gaierror",
+                "1 True 443",
             ]
         );
         // The connection to this machine did not come to the proxy.

@@ -167,6 +167,10 @@ unsafe fn changed(
     } else {
         PathBuf::from(name)
     };
+    // It is another file in another folder.
+    if found.is_relative() && !same_folder {
+        return None;
+    }
     around.path = value(&env, "PATH");
     let given = Launch {
         program: found,

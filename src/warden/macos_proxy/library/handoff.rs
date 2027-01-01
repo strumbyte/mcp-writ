@@ -195,10 +195,26 @@ fn behind_env(launch: &Launch, around: &Around) -> Option<Launch> {
     if name.as_bytes().starts_with(b"-") || name.as_bytes().contains(&b'=') {
         return None;
     }
+    let program = find(name, around).filter(|program| needs_no_shell(program))?;
     Some(Launch {
-        program: find(name, around)?,
+        program,
         args: words,
     })
+}
+
+/// Whether the system starts `program` by itself. A text that does not name its
+/// interpreter is run by the shell, or by what stands in for it in `env`.
+fn needs_no_shell(program: &Path) -> bool {
+    const IMAGES: [&[u8]; 4] = [
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"\xca\xfe\xba\xbf",
+        b"\x7fELF",
+    ];
+    let mut head = Vec::new();
+    let file = std::fs::File::open(program);
+    file.is_ok_and(|file| file.take(4).read_to_end(&mut head).is_ok())
+        && (head.starts_with(b"#!") || IMAGES.contains(&&*head))
 }
 
 /// The program that the shell would start, if that is all it has to do.
@@ -212,7 +228,7 @@ fn behind_shell(launch: &Launch, around: &Around) -> Option<Launch> {
     }
     let args = one_command(command.as_bytes())?;
     let program = find(&args[0], around)?;
-    let gains = !is_system(&program) || leads_on(&program);
+    let gains = (!is_system(&program) || leads_on(&program)) && needs_no_shell(&program);
     gains.then_some(Launch { program, args })
 }
 

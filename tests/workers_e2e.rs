@@ -1344,6 +1344,32 @@ for line in sys.stdin:
         said(id, {"content": [{"type": "text", "text": f"{os.getpid()} {text}"}]})
 "#;
 
+/// The Python that `/usr/bin/python3` starts.
+#[cfg(target_os = "macos")]
+const REAL_PYTHON: &str = "/Library/Developer/CommandLineTools/usr/bin/python3";
+
+/// Whether the system loads a library into `program`, without mcp-writ.
+#[cfg(target_os = "macos")]
+fn takes_a_library(program: &str) -> bool {
+    let dir = common::real_tempdir();
+    let library = dir.path().join("probe.dylib");
+    std::fs::write(dir.path().join("probe.rs"), "").unwrap();
+    let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--crate-type=cdylib", "-o"])
+        .args([&library, &dir.path().join("probe.rs")])
+        .output()
+        .expect("run rustc");
+    assert!(built.status.success(), "{built:?}");
+    let output = Command::new(program)
+        .args(["-c", "pass"])
+        .env("DYLD_INSERT_LIBRARIES", &library)
+        .env("DYLD_PRINT_LIBRARIES", "1")
+        .output()
+        .unwrap();
+    let loaded = String::from_utf8_lossy(&output.stderr).contains("probe.dylib");
+    output.status.success() && loaded
+}
+
 /// The same for servers in Node.js and Python, with the functions of theirs
 /// that read no proxy settings.
 #[cfg(target_os = "macos")]
@@ -1366,7 +1392,7 @@ fn servers_that_know_no_proxy_connect_only_to_where_they_may() {
     ] {
         let found = if interpreter.is_empty() {
             // What is there only starts this one.
-            let real = Path::new("/Library/Developer/CommandLineTools/usr/bin/python3");
+            let real = Path::new(REAL_PYTHON);
             real.exists().then(|| of_macos.to_path_buf())
         } else {
             std::env::split_paths(&std::env::var_os("PATH").unwrap())
@@ -1417,7 +1443,7 @@ fn servers_that_know_no_proxy_connect_only_to_where_they_may() {
         let end = session.finish();
         assert!(end.success, "{what}: {}", end.stderr);
         // Whether it loads the library depends on how Apple signed it.
-        if interpreter == of_macos && end.stderr.contains("only those that follow the proxy") {
+        if interpreter == of_macos && !takes_a_library(REAL_PYTHON) {
             assert_eq!(said, ["refused"; 3], "{what}: {}", end.stderr);
             record(&format!("{what}: loads no library and reached nothing"));
             continue;

@@ -42,6 +42,7 @@ mod os {
     pub const EAI_NONAME: i32 = 8;
     /// A closed connection is told by the result, not by a signal.
     pub const MSG_NOSIGNAL: i32 = 0x80000;
+    pub const AI_NUMERICSERV: i32 = 0x1000;
 }
 #[cfg(target_os = "linux")]
 mod os {
@@ -55,6 +56,7 @@ mod os {
     pub const ECONNREFUSED: i32 = 111;
     pub const EAI_NONAME: i32 = -2;
     pub const MSG_NOSIGNAL: i32 = 0x4000;
+    pub const AI_NUMERICSERV: i32 = 0x400;
 }
 use os::*;
 
@@ -63,6 +65,7 @@ const AF_INET: i32 = 2;
 const SOCK_STREAM: i32 = 1;
 const IPPROTO_IPV6: i32 = 41;
 const F_GETFL: i32 = 3;
+const AI_CANONNAME: i32 = 2;
 const AI_NUMERICHOST: i32 = 4;
 const EPERM: i32 = 1;
 const EINTR: i32 = 4;
@@ -467,6 +470,10 @@ unsafe extern "C" fn getaddrinfo_by_name(
         });
         (CStr::from_ptr(host), asked.unwrap_or_default())
     };
+    if asked.flags & AI_NUMERICHOST != 0 {
+        // No name is wanted.
+        return lookup(host, hints);
+    }
     let stand_in = match name.to_str() {
         Ok(name) => stand_in(name, asked.family),
         Err(_) => Err(()),
@@ -477,7 +484,8 @@ unsafe extern "C" fn getaddrinfo_by_name(
             if asked.family == AF_UNSPEC || !local {
                 asked.family = AF_INET;
             }
-            asked.flags = AI_NUMERICHOST;
+            // The others are about what a name leads to.
+            asked.flags = asked.flags & (AI_CANONNAME | AI_NUMERICSERV) | AI_NUMERICHOST;
             match CString::new(ip.to_string()) {
                 Ok(ip) => lookup(ip.as_ptr(), &asked),
                 Err(_) => EAI_NONAME,
