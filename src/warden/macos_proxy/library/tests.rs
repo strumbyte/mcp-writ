@@ -44,7 +44,7 @@ impl Programs {
     }
 
     fn kept(&self, launch: &Launch, shell_file: bool, same_folder: bool) -> Option<Launch> {
-        let path = self.text("/nowhere:DIR:/bin");
+        let path = self.text("/nowhere:DIR:/usr/bin:/bin");
         let around = Around {
             libraries: LIBRARY.as_ref(),
             path: Some(path.as_ref()),
@@ -437,18 +437,22 @@ fn only_a_program_that_can_load_the_library_is_given_it() {
         let both = several(&[program(X86_64, None), image]);
         assert_eq!(fit(both), Some(expected), "{signed:?}");
     }
-    // One of Apple's own kind, as the Python of its developer tools.
+    // One that signs pointers (arm64e) ends, whatever its signature allows, and
+    // is the part that the system starts.
     for (signed, expected) in [
         (None, Fit::Dies),
         (Some((0, &[][..])), Fit::Dies),
-        (Some((0, &[ANY_SIGNER])), Fit::Loads),
+        (Some((0, &[ANY_SIGNER])), Fit::Dies),
+        (Some((HARDENED, &[ALLOW, ANY_SIGNER])), Fit::Dies),
         (Some((HARDENED, &[ANY_SIGNER])), Fit::Ignores),
     ] {
         let mut image = program(ARM64, signed);
         image[8..12].copy_from_slice(&0x8000_0002_u32.to_le_bytes());
         assert_eq!(fit(image.clone()), Some(expected), "{signed:?}");
-        let both = several(&[image, program(ARM64, None)]);
-        assert_eq!(fit(both), Some(Fit::Loads));
+        let plain = program(ARM64, None);
+        for both in [[image.clone(), plain.clone()], [plain, image]] {
+            assert_eq!(fit(several(&both)), Some(expected), "{signed:?}");
+        }
     }
     assert_eq!(fit(program(X86_64, None)), Some(Fit::Dies));
     assert_eq!(fit(several(&[program(X86_64, None)])), Some(Fit::Dies));
@@ -531,4 +535,69 @@ subprocess.run(["says", "last"], env={"PATH": env["PATH"]})
     };
     assert_eq!(without, said(false));
     assert_eq!(run(Some(&library)).unwrap(), said(true));
+}
+
+/// What is said of a program holds for this system: one that is given the
+/// library runs, and has it where that is said.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn the_system_starts_what_is_given_the_library() {
+    const PROGRAM: &str = r#"
+#include <mach-o/dyld.h>
+#include <string.h>
+int main(void) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++)
+        if (strstr(_dyld_get_image_name(i), "libmcp-writ-dialer")) return 7;
+    return 0;
+}"#;
+    let dir = crate::testutil::real_tempdir().unwrap();
+    let place = |name: &str| dir.path().join(name);
+    std::fs::write(place("program.c"), PROGRAM).unwrap();
+    let library = Library::write(None).unwrap().unwrap();
+    let done = |command: &mut std::process::Command| {
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{command:?}: {output:?}");
+    };
+    const ALLOW: &str = "allow-dyld-environment-variables";
+    const ANY_SIGNER: &str = "disable-library-validation";
+    for (name, kinds, options, entitlements, expected) in [
+        ("plain", &["arm64"][..], "", &[][..], Fit::Loads),
+        ("hardened", &["arm64"], "runtime", &[], Fit::Ignores),
+        (
+            "open",
+            &["arm64"],
+            "runtime",
+            &[ALLOW, ANY_SIGNER],
+            Fit::Loads,
+        ),
+        ("arm64e", &["arm64e"], "", &[ANY_SIGNER], Fit::Dies),
+        ("both", &["arm64", "arm64e"], "", &[ANY_SIGNER], Fit::Dies),
+    ] {
+        let program = place(name);
+        let mut compiler = std::process::Command::new("/usr/bin/cc");
+        compiler.args(kinds.iter().flat_map(|kind| ["-arch", kind]));
+        done(compiler.arg("-o").args([&program, &place("program.c")]));
+        let keys = entitlements.iter();
+        let keys = keys.map(|key| format!("<key>com.apple.security.cs.{key}</key><true/>"));
+        let keys = keys.collect::<String>();
+        let text = format!("<plist version=\"1.0\"><dict>{keys}</dict></plist>");
+        std::fs::write(place("entitlements"), text).unwrap();
+        let mut signer = std::process::Command::new("/usr/bin/codesign");
+        signer.args(["-f", "-s", "-", "--entitlements"]);
+        signer.arg(place("entitlements"));
+        if !options.is_empty() {
+            signer.args(["-o", options]);
+        }
+        done(signer.arg(&program));
+
+        assert_eq!(handoff::fit_of_program(&program), expected, "{name}");
+        let mut command = std::process::Command::new(&program);
+        if expected == Fit::Dies {
+            // Older systems start no program of this kind at all.
+            continue;
+        }
+        let status = command.env(VARIABLE, library.path()).status().unwrap();
+        let there = if expected == Fit::Loads { 7 } else { 0 };
+        assert_eq!(status.code(), Some(there), "{name}: {status}");
+    }
 }

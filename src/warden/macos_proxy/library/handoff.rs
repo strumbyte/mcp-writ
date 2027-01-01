@@ -436,7 +436,7 @@ pub(crate) fn fit_of(image: &mut (impl Read + Seek), own: u32) -> Option<Fit> {
         }
         _ => vec![0],
     };
-    let mut apples = None;
+    let mut found = None;
     for start in parts {
         let head = image.part(start, 32)?;
         if little(&head, 0)? != 0xfeed_facf {
@@ -445,21 +445,21 @@ pub(crate) fn fit_of(image: &mut (impl Read + Seek), own: u32) -> Option<Fit> {
         if little(&head, 4)? != own {
             continue;
         }
-        // Kind 2 of ARM64 (arm64e) is for the programs of Apple.
-        if own == ARM64 && little(&head, 8)? & 0xff_ffff == 2 {
-            apples = Some((start, head));
-        } else {
-            return fit_of_part(image, start, &head, false);
+        // The kinds of ARM64 after the first two (arm64e) sign pointers. The
+        // system prefers such a part to one of the others.
+        let signs_pointers = own == ARM64 && little(&head, 8)? & 0xff_ffff > 1;
+        if signs_pointers || found.is_none() {
+            found = Some((start, head, signs_pointers));
         }
     }
-    match apples {
-        Some((start, head)) => fit_of_part(image, start, &head, true),
+    match found {
+        Some((start, head, signs_pointers)) => fit_of_part(image, start, &head, signs_pointers),
         None => Some(Fit::Dies),
     }
 }
 
-/// `signs_pointers` is for arm64e: such a process takes a library without
-/// signed pointers only if it may load those of others.
+/// With `signs_pointers`, the process takes no library that does not sign them
+/// too, whatever its own signature allows.
 fn fit_of_part(
     image: &mut impl Image,
     start: u64,
@@ -507,8 +507,8 @@ fn fit_of_part(
     let asks = may("cs.allow-dyld-environment-variables") || may("get-task-allow");
     Some(if flags & (RESTRICT | HARDENED) != 0 && !asks {
         Fit::Ignores
-    } else if (signs_pointers || flags & (ONLY_SAME_SIGNER | HARDENED) != 0)
-        && !may("cs.disable-library-validation")
+    } else if signs_pointers
+        || flags & (ONLY_SAME_SIGNER | HARDENED) != 0 && !may("cs.disable-library-validation")
     {
         Fit::Dies
     } else {
