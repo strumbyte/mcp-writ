@@ -312,15 +312,15 @@ The draft declares `policy version=2` unless you pass `--policy-version 3`. A v3
 `--policy-version 4` writes a draft that runs tools with different permissions in separate processes (`policy version=4`, below). It differs from a v2 or v3 draft as follows.
 
 - The paths that the server needs to start are in `runtime`, not in `defaults`. The interpreter, libraries and packages such as `node_modules` get `mode="exec"`; the folder of the server itself gets `mode="read"`.
-- The `server` block has `workers "split"`. Give tools that share data in memory the same `worker="name"`.
+- The `server` block has `workers "split"`. Give tools that share data in memory the same `worker="name"`. If loading the policy asks for `control`, name a tool there, as in `workers "split" control="read_file"`: its process then answers everything but tool calls. Take the one with the fewest permissions.
 - The only permission that the draft gives to a tool is `process { allow }`, where the tool was seen to start programs. Files and destinations are not guessed: a `// REVIEW:` note above each tool that needs them shows what to write. The example has `argument="name"` for a tool whose caller passes the path, and `argument=#false` for one that uses files its caller does not name.
 - For a command that starts the server as another process, such as `npx`, the draft has `runtime { process { allow } }`. That applies to every tool, so if you can, launch the server itself, as in `node server.js`, and remove that line.
 
 Check a generated draft for the following before adopting it as the base:
 
 - If `server` / `tool` entries are absent, add the actual tools you intend to use. Tools absent from the policy are denied.
-- If `defaults.filesystem` has no allowed paths, add the runtime files.
-- Give each tool marked `// REVIEW: tool-paths:` the data it may use, inside the tool: `filesystem { allow "/data/**" mode="read" }`. The draft closes every tool with `server-defaults { filesystem { allow none=#true } }`, so a path added only to `defaults.filesystem` does not reach a tool. On macOS and Windows add it in both places. A tool that you allow or add yourself, and that takes no path, needs `filesystem { require-path #false }`; the draft already writes this where the schema shows it.
+- If `defaults.filesystem` has no allowed paths, add the runtime files. In a version 4 draft they belong in `runtime { filesystem }`; version 4 refuses `defaults.filesystem`.
+- Give each tool marked `// REVIEW: tool-paths:` the data it may use, inside the tool: `filesystem { allow "/data/**" mode="read" }`. In a version 4 draft that is all. A version 2 or 3 draft closes every tool with `server-defaults { filesystem { allow none=#true } }`, so a path added only to `defaults.filesystem` does not reach a tool. On macOS and Windows add it in both places. A tool that you allow or add yourself, and that takes no path, needs `filesystem { require-path #false }`; the draft already writes this where the schema shows it.
 - Review the reasons in `REVIEW` / `WARNING` comments. Unbound handlers or tools without sufficient evidence may have no `side_effect`.
 - Review and retain `args_schema` and `tools-list-hash` obtained from live discovery. Do not invent a hash value.
 - A `// REVIEW: schema-unsupported: inputSchema uses unsupported schema features` comment means the discovered schema was **not** copied — write a reviewed `args_schema` yourself before relying on argument validation for that tool.

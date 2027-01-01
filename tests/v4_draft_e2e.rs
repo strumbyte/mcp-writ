@@ -190,6 +190,14 @@ fn the_server_runs_once_the_edits_in_the_draft_are_made() {
         };
         edited = edited.replacen(line, &closed, 1);
     }
+    // No tool has only what all others have too, which the draft says to settle
+    // like this.
+    assert!(draft.contains(r#"control="tool name""#), "{draft}");
+    let edited = edited.replacen(
+        "\n    workers \"split\"\n",
+        "\n    workers \"split\" control=\"read_file\"\n",
+        1,
+    );
     let policy = server.root.join("policy.kdl");
     std::fs::write(&policy, &edited).unwrap();
     std::fs::write(server.root.join("data/in.txt"), "the input").unwrap();
@@ -211,10 +219,12 @@ fn the_server_runs_once_the_edits_in_the_draft_are_made() {
         ("read_file", format!(r#"{{"path":"{notes}/all.txt"}}"#)),
         ("read_file", r#"{"path":"/proc/self/environ"}"#.to_string()),
     ];
-    let mut input = String::from(concat!(
+    let initialize = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","#,
         r#""capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
-        "\n",
+        "\n"
+    );
+    let mut input = String::from(concat!(
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         "\n",
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
@@ -236,11 +246,15 @@ fn the_server_runs_once_the_edits_in_the_draft_are_made() {
             policy.to_str().unwrap(),
             "--report",
             report.to_str().unwrap(),
+            "--audit-log",
+            &server.path("audit.jsonl"),
         ])
         .env(
             mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
             digest,
         )
+        // The draft pins `server.py`, which lies in a temporary folder here.
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -248,7 +262,7 @@ fn the_server_runs_once_the_edits_in_the_draft_are_made() {
         .unwrap();
     // The pipe stays open until every answer is there.
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(input.as_bytes()).unwrap();
+    stdin.write_all(initialize.as_bytes()).unwrap();
     let (sender, lines) = std::sync::mpsc::channel();
     let output = std::io::BufReader::new(child.stdout.take().unwrap());
     std::thread::spawn(move || {
@@ -262,6 +276,10 @@ fn the_server_runs_once_the_edits_in_the_draft_are_made() {
         match lines.recv_timeout(std::time::Duration::from_secs(60)) {
             Ok(line) => answers.push(line),
             Err(_) => break,
+        }
+        // Everything else has to wait for the answer to `initialize`.
+        if answers.len() == 1 {
+            stdin.write_all(input.as_bytes()).unwrap();
         }
     }
     drop(stdin);
@@ -286,6 +304,19 @@ fn the_server_runs_once_the_edits_in_the_draft_are_made() {
     let noted = std::fs::read_to_string(server.root.join("app/notes/all.txt")).unwrap();
     assert_eq!(noted, "remember");
     let report = std::fs::read_to_string(report).unwrap();
-    let workers = report.matches("\"exit_code\"").count();
-    assert!(workers >= 4, "a process for each tool: {report}");
+    let json = nojson::RawJson::parse(report.trim()).unwrap();
+    let workers = json.value().to_member("workers").unwrap().required();
+    let mut started = Vec::new();
+    for worker in workers.unwrap().to_array().unwrap() {
+        let member = |name| worker.to_member(name).unwrap().required().unwrap();
+        assert_eq!(member("status").as_raw_str(), "\"exited\"", "{report}");
+        started.push(member("tools").as_raw_str());
+    }
+    started.sort();
+    let each = ["add_note", "read_file", "run_command", "write_file"];
+    assert_eq!(
+        started,
+        each.map(|tool| format!("[\"{tool}\"]")),
+        "{report}"
+    );
 }
