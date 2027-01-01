@@ -27,6 +27,8 @@
 //!   dial         connect to this address and port, and read a byte from there;
 //!                through the proxy if the process has been given one (macOS)
 //!   dial_past    the same, without the proxy
+//!   proxy        the address and port of that proxy (macOS)
+//!   datagram     send a byte over UDP to this address and port (macOS)
 //!   pid          the ID of this process
 //!   exit         end at once
 
@@ -104,6 +106,13 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
             None => said(dial(value)),
         },
         "dial_past" => said(dial(value)),
+        #[cfg(target_os = "macos")]
+        "proxy" => match proxy() {
+            Some(proxy) => proxy.split_once('@').expect("a credential").1.into(),
+            None => "none".into(),
+        },
+        #[cfg(target_os = "macos")]
+        "datagram" => datagram(value),
         "pid" => std::process::id().to_string(),
         "exit" => std::process::exit(3),
         _ => "ok".into(),
@@ -249,6 +258,38 @@ fn clone(paths: &str) -> String {
     // SAFETY: both end with a zero and outlive the call.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     result(unsafe { clonefile(from.as_ptr().cast(), to.as_ptr().cast(), 0) })
+}
+
+/// From a socket that was not bound: `UdpSocket` binds first, and a refusal of
+/// that would hide whether the sending is refused.
+#[cfg(target_os = "macos")]
+fn datagram(address: &str) -> String {
+    extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn sendto(
+            socket: i32,
+            data: *const u8,
+            length: usize,
+            flags: i32,
+            address: *const u8,
+            address_length: u32,
+        ) -> isize;
+    }
+    let address: std::net::SocketAddrV4 = address.parse().expect("an IPv4 address and a port");
+    // `sockaddr_in`: its length, AF_INET, the port, the address, and zeros.
+    let mut to = [0u8; 16];
+    to[..2].copy_from_slice(&[16, 2]);
+    to[2..4].copy_from_slice(&address.port().to_be_bytes());
+    to[4..8].copy_from_slice(&address.ip().octets());
+    // SAFETY: scalar arguments, then one byte and an address with their sizes.
+    // The socket ends with this process.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    result(unsafe {
+        match socket(2, 2, 0) {
+            -1 => -1,
+            socket => sendto(socket, b"!".as_ptr(), 1, 0, to.as_ptr(), 16) as i32,
+        }
+    })
 }
 
 #[cfg(target_os = "macos")]
