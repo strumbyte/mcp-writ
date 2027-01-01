@@ -7,7 +7,7 @@ use crate::enforcement::{EnforcementObservation, EnforcementPlan, SandboxBackend
 use crate::error::{SandboxStage, WardenError};
 use crate::execution::ExecutionTarget;
 use crate::policy::Policy;
-use crate::policy::isolation::launch::{ProcessPlan, processes};
+use crate::policy::isolation::launch::{ProcessPlan, network_refusal, processes};
 use crate::verifier::fail_on::FailOn;
 use crate::verifier::hash;
 use crate::verifier::identity::LaunchIdentity;
@@ -98,6 +98,8 @@ pub(super) struct PreparedLaunch<'a> {
     /// turns it into the launch refusal.
     #[cfg(target_os = "linux")]
     pub(super) linux_refusal: Option<String>,
+    /// Why a process cannot have its network rules here.
+    pub(super) network_refusal: Option<String>,
     /// Why the processes of the server cannot be kept apart here.
     pub(super) split_refusal: Option<String>,
     /// The argv resolution the Linux route selection screened. Reusing it
@@ -160,6 +162,17 @@ impl<'a> PreparedLaunch<'a> {
         } else {
             None
         };
+
+        // Up to version 3, and in a container, the sandbox itself decides.
+        let network_refusal = (policy.uses_isolation()
+            && sandbox_skip_reason.is_none()
+            && !matches!(component, super::Emitter::Guest))
+        .then(|| {
+            let processes = planned.iter();
+            let processes = processes.map(|p| (p.worker.as_deref().unwrap_or(""), &p.policy));
+            network_refusal(processes, &target)
+        })
+        .flatten();
 
         // The masked-tree screen judges the same paths the launch resolves
         // below: the resolved executable and the first payload arg must
@@ -255,7 +268,13 @@ impl<'a> PreparedLaunch<'a> {
                             visibility.clone(),
                         );
                         if selection.selected.is_none() {
-                            linux_refusal.get_or_insert_with(|| named(selection.reason.clone()));
+                            linux_refusal.get_or_insert_with(|| {
+                                let reason = selection.reason.clone();
+                                named(match selection.violations.first() {
+                                    Some(first) => format!("{reason}: {first}"),
+                                    None => reason,
+                                })
+                            });
                         }
                         warden.set_linux_selection(selection);
                     }
@@ -362,6 +381,7 @@ impl<'a> PreparedLaunch<'a> {
             linux_mechanism,
             #[cfg(target_os = "linux")]
             linux_refusal,
+            network_refusal,
             split_refusal,
             #[cfg(target_os = "linux")]
             route_resolution,
@@ -383,25 +403,31 @@ impl<'a> PreparedLaunch<'a> {
         plan
     }
 
-    /// Refuse before anything is started where the processes of the server
-    /// could reach what is only allowed to another one of them.
+    /// Refuse before anything is started where a process of the server could
+    /// not have its network rules, or could reach what is only allowed to
+    /// another one of them.
     pub(super) fn refuse_split(&self) -> Result<(), LaunchError> {
-        if let Some(reason) = &self.split_refusal {
-            let report = self.fail.fail(
-                self.launch_plan(None),
-                Vec::new(),
-                LaunchIdentity::for_launch(&self.argv, &self.policy.hash_entries).finish(),
+        let (reason, detail) = match (&self.network_refusal, &self.split_refusal) {
+            (Some(reason), _) => (reason, reason.clone()),
+            (None, Some(reason)) => (
+                reason,
                 format!("the tools cannot run in separate processes here: {reason}"),
-            );
-            return Err(self.fail.err(
-                LaunchErrorKind::Spawn {
-                    argv: self.argv.clone(),
-                    source: WardenError::sandbox_setup(SandboxStage::Policy, reason.clone()),
-                },
-                report,
-            ));
-        }
-        Ok(())
+            ),
+            (None, None) => return Ok(()),
+        };
+        let report = self.fail.fail(
+            self.launch_plan(None),
+            Vec::new(),
+            LaunchIdentity::for_launch(&self.argv, &self.policy.hash_entries).finish(),
+            detail,
+        );
+        Err(self.fail.err(
+            LaunchErrorKind::Spawn {
+                argv: self.argv.clone(),
+                source: WardenError::sandbox_setup(SandboxStage::Policy, reason.clone()),
+            },
+            report,
+        ))
     }
 
     /// Linux only — the two pre-resolve refusals. A refused egress

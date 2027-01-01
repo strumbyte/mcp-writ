@@ -448,7 +448,7 @@ candidate surfaces) and records a verdict per mechanism. It is the
 winiso]`:
 
 ```powershell
-scripts\validate-windows-isolation.ps1        # Windows x86-64 interactive + rustc
+scripts\validate-windows-isolation.ps1        # Windows x86-64 interactive + rustc + internet
 scripts\validate-windows-isolation.ps1 -Lab   # + Insider/preview lab legs (gated)
 ```
 

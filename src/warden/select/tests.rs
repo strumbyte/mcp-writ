@@ -71,6 +71,41 @@ fn bare_port_policy() -> Policy {
     p
 }
 
+/// A port that is open to every destination takes no exception on native.
+#[test]
+fn a_deny_beside_an_open_port_needs_namespaced() {
+    let mut p = bare_port_policy();
+    let deny = |dest| EgressRule {
+        allow: false,
+        dest,
+        proto: EgressProto::Any,
+        port: None,
+    };
+    let rules = &mut p.network.outbound.egress_rules;
+    rules.push(deny(EgressDest::Cidr("192.0.2.0/24".to_string())));
+    let (yes, no) = (probe(true), probe(false));
+    let select = |p: &Policy, pr, request| decide(request, &input(p, pr, upstream(), 8));
+    let older = select(&p, &yes, LinuxMechanismRequest::Native);
+    assert_eq!(older.selected, Some(LinuxNativeMechanism::Native));
+
+    p.version = 4;
+    let native = select(&p, &yes, LinuxMechanismRequest::Native);
+    assert_eq!(native.selected, None);
+    let found = &native.violations;
+    assert!(
+        found.iter().any(|v| v.contains("192.0.2.0/24")),
+        "{found:?}"
+    );
+    let auto = select(&p, &yes, LinuxMechanismRequest::Auto);
+    assert_eq!(auto.selected, Some(LinuxNativeMechanism::Namespaced));
+    assert_eq!(select(&p, &no, LinuxMechanismRequest::Auto).selected, None);
+
+    // Without the open port nothing is reachable, and the deny holds.
+    p.network.outbound.egress_rules.remove(0);
+    let native = select(&p, &yes, LinuxMechanismRequest::Native);
+    assert_eq!(native.selected, Some(LinuxNativeMechanism::Native));
+}
+
 fn name_allow_policy() -> Policy {
     let mut p = Policy::default();
     p.network.outbound.egress_rules = vec![EgressRule {

@@ -4,6 +4,7 @@
 
 mod common;
 
+use mcp_writ::policy::kdl_loader::load_kdl_policy_document_scanned_rules;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -21,7 +22,7 @@ const SYSCALLS: &str = r#""read" "write" "close" "openat" "open"
     "getrandom" "prctl" "arch_prctl" "set_tid_address" "set_robust_list" "sched_getaffinity"
     "madvise" "prlimit64" "getrlimit" "rseq" "getdents64" "access" "faccessat" "faccessat2"
     "readlink" "readlinkat" "fadvise64" "uname" "sysinfo" "poll" "memfd_create" "ftruncate"
-    "link" "linkat" "rename" "renameat" "renameat2" "socket" "bind" "listen" "connect" "getsockname" "setsockopt" "getsockopt""#;
+    "link" "linkat" "rename" "renameat" "renameat2" "socket" "bind" "listen" "connect" "getsockname" "setsockopt" "getsockopt" "recvfrom""#;
 
 /// `a` is the control worker's tool; `b` and `c` have a process each.
 const TOOLS: &str = r#"workers "split" control="a"
@@ -163,8 +164,9 @@ impl Setup {
     }
 
     fn command(&self, command: &str, options: &[&str], server: &[&str]) -> Command {
-        let digest = mcp_writ::policy::loader::load_policy(&self.policy)
-            .and_then(|p| p.bind_to_server(Some("s")))
+        // As `policy resolve` does: the mechanism is not known to the document.
+        let digest = load_kdl_policy_document_scanned_rules(&self.policy, "", None)
+            .and_then(|(p, _)| p.bind_to_server(Some("s")))
             .ok()
             .and_then(|p| mcp_writ::policy::authority::effective_hash_for_approval(&p).ok())
             .unwrap_or_default();
@@ -238,8 +240,12 @@ impl Setup {
 
     /// The mechanisms this machine can keep the processes apart with.
     fn mechanisms(&self) -> Vec<&'static str> {
+        self.mechanisms_of(MECHANISMS.1)
+    }
+
+    fn mechanisms_of(&self, mechanisms: &[&'static str]) -> Vec<&'static str> {
         let mut out = Vec::new();
-        for mechanism in MECHANISMS.1.iter().copied() {
+        for mechanism in mechanisms.iter().copied() {
             let mut session = self.start(mechanism, &[]);
             if session.handshake().is_some() {
                 assert!(session.finish().success);
@@ -1019,6 +1025,376 @@ fn a_shared_folder_stays_open_when_one_process_ends() {
         }
         let end = session.finish();
         assert_eq!(end.statuses(), ["a exited", "b failed", "c exited"]);
+    }
+}
+
+/// `dial` of the server, in a form the Auditor sees no destination in: what
+/// is refused here is refused by the system.
+#[cfg(any(target_os = "linux", windows))]
+fn dial(address: impl std::fmt::Display) -> String {
+    let hex: String = address
+        .to_string()
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!(r#""op":"dial","hex":"{hex}""#)
+}
+
+/// Something outside the loopback device that sends a byte, for programs of
+/// this machine. `None` without an address for it.
+#[cfg(target_os = "linux")]
+fn peer() -> Option<std::net::SocketAddr> {
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    // No packet is sent to find the address.
+    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    if probe.connect((Ipv4Addr::new(203, 0, 113, 1), 53)).is_err() {
+        common::skip_e2e_test("no route for an IPv4 address");
+        return None;
+    }
+    let listener = TcpListener::bind((probe.local_addr().unwrap().ip(), 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.write_all(b"!");
+        }
+    });
+    Some(address)
+}
+
+/// Only the process of a tool that may connect can, and only to where that
+/// tool may.
+#[cfg(target_os = "linux")]
+#[test]
+fn each_process_connects_only_to_where_its_tool_may() {
+    use std::net::SocketAddr;
+    let (Some(first), Some(second)) = (peer(), peer()) else {
+        return;
+    };
+    let (ip, first, second) = (first.ip(), first.port(), second.port());
+    // The native route limits ports, the other one destinations too.
+    for (mechanism, host) in [("native", "*".to_string()), ("namespaced", ip.to_string())] {
+        let setup = Setup::new(&format!(
+            r#"workers "split" control="a"
+    tool "a" {{}}
+    tool "b" {{ network {{ allow host="{host}" port={first} argument=#false }} }}
+    tool "c" {{ network {{ allow host="{host}" port={second} argument=#false }} }}"#
+        ));
+        if !setup.mechanisms_of(&[mechanism]).contains(&mechanism) {
+            continue;
+        }
+        let mut session = setup.start(mechanism, &[]);
+        session.handshake().unwrap();
+        for (tool, port, reached) in [
+            ("a", first, false),
+            ("a", second, false),
+            ("b", first, true),
+            ("b", second, false),
+            ("c", first, false),
+            ("c", second, true),
+        ] {
+            let (_, said) = session.call(tool, &dial(SocketAddr::new(ip, port)));
+            assert_eq!(said == "ok", reached, "{mechanism}: {tool} {port}: {said}");
+            if mechanism == "native" && !reached {
+                assert_eq!(said, "PermissionError");
+            }
+        }
+        // The same port of a machine that the tool may not reach.
+        let elsewhere = SocketAddr::from(([198, 51, 100, 7], first));
+        if mechanism == "namespaced" {
+            assert_ne!(session.call("b", &dial(elsewhere)).1, "ok");
+        }
+        let end = session.finish();
+        assert!(end.success, "{mechanism}: {}", end.stderr);
+        assert_eq!(end.statuses(), ["a exited", "b exited", "c exited"]);
+        if mechanism == "namespaced" {
+            let found = |event: &str, worker: &str, address: SocketAddr| {
+                let parts = [
+                    format!(r#""event_type":"{event}""#),
+                    format!(r#""worker":"{worker}""#),
+                    format!("dest={} port={}", address.ip(), address.port()),
+                ];
+                end.audit
+                    .lines()
+                    .any(|line| parts.iter().all(|part| line.contains(part)))
+            };
+            for (event, worker, address) in [
+                ("sandbox.network_denied", "b", elsewhere),
+                ("sandbox.network_allowed", "b", SocketAddr::new(ip, first)),
+                ("sandbox.network_allowed", "c", SocketAddr::new(ip, second)),
+            ] {
+                assert!(
+                    found(event, worker, address),
+                    "{event} {worker}: {}",
+                    end.audit
+                );
+            }
+        }
+    }
+}
+
+/// Nothing answers at the address, so a process that may connect waits in
+/// vain, and one that may not is refused at once.
+#[cfg(windows)]
+#[test]
+fn only_the_process_of_a_tool_that_may_connect_gets_out() {
+    let address = "192.0.2.1:443";
+    for (mechanism, rules) in [
+        (
+            "appcontainer",
+            r#"allow host="*" argument=#false; inbound allow=#true"#,
+        ),
+        ("psec", r#"allow host="192.0.2.1" argument=#false"#),
+    ] {
+        let setup = Setup::new(&format!(
+            r#"workers "split" control="a"
+    tool "a" {{}}
+    tool "b" {{ network {{ {rules} }} }}"#
+        ));
+        if !setup.mechanisms_of(&[mechanism]).contains(&mechanism) {
+            continue;
+        }
+        let mut session = setup.start(mechanism, &[]);
+        session.handshake().unwrap();
+        for (tool, refused) in [("a", true), ("b", false)] {
+            let (_, said) = session.call(tool, &dial(address));
+            assert_eq!(
+                said == "PermissionError",
+                refused,
+                "{mechanism}: {tool}: {said}"
+            );
+        }
+        if mechanism == "psec" {
+            let (_, said) = session.call("b", &dial("192.0.2.2:443"));
+            assert_eq!(said, "PermissionError", "another destination");
+        }
+        let end = session.finish();
+        assert!(end.success, "{mechanism}: {}", end.stderr);
+    }
+}
+
+/// Where each tool may go is its own: PSEC refuses what only another tool may
+/// reach. Nothing answers, so what is allowed ends without an answer.
+#[cfg(windows)]
+#[test]
+fn each_process_gets_only_the_destinations_of_its_tool() {
+    let [first, second] = ["192.0.2.1", "198.51.100.7"];
+    for (workers, open) in [
+        (
+            "workers \"split\" control=\"a\"",
+            [("b", first), ("c", second)].as_slice(),
+        ),
+        ("workers \"shared\"", &[("a", first), ("a", second)]),
+    ] {
+        let setup = Setup::new(&format!(
+            r#"{workers}
+    tool "a" {{}}
+    tool "b" {{ network {{ allow host="{first}" argument=#false }} }}
+    tool "c" {{ network {{ allow host="{second}" argument=#false }} }}"#
+        ));
+        if !setup.mechanisms_of(&["psec"]).contains(&"psec") {
+            return;
+        }
+        let mut session = setup.start("psec", &[]);
+        session.handshake().unwrap();
+        let tools: &[_] = if open[0].0 == "a" {
+            &["a"]
+        } else {
+            &["a", "b", "c"]
+        };
+        for tool in tools {
+            for address in [first, second, "203.0.113.9"] {
+                let (_, said) = session.call(tool, &dial(format!("{address}:443")));
+                let refused = !open.contains(&(*tool, address));
+                assert_eq!(
+                    said == "PermissionError",
+                    refused,
+                    "{workers}: {tool} {address}: {said}"
+                );
+            }
+        }
+        let end = session.finish();
+        assert!(end.success, "{}", end.stderr);
+    }
+}
+
+/// What is allowed also carries data. The peers are outside this computer,
+/// whose own addresses a container cannot reach, and send something first.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs two peers: MCP_WRIT_TEST_PEERS=<IPv4:port>,<IPv4:port>"]
+fn an_allowed_connection_carries_data() {
+    let peers = std::env::var("MCP_WRIT_TEST_PEERS").expect("MCP_WRIT_TEST_PEERS");
+    let (first, second) = peers.split_once(',').expect("two peers");
+    let host = |peer: &str| peer.split(':').next().unwrap().to_string();
+    assert_ne!(host(first), host(second));
+    let one = |peer: &str| format!(r#"allow host="{}" argument=#false"#, host(peer));
+    let all = r#"allow host="*" argument=#false; inbound allow=#true"#.to_string();
+    for (mechanism, b, c, open) in [
+        (
+            "appcontainer",
+            all,
+            String::new(),
+            [("b", first), ("b", second)],
+        ),
+        (
+            "psec",
+            one(first),
+            one(second),
+            [("b", first), ("c", second)],
+        ),
+    ] {
+        let setup = Setup::new(&format!(
+            r#"workers "split" control="a"
+    tool "a" {{}}
+    tool "b" {{ network {{ {b} }} }}
+    tool "c" {{ network {{ {c} }} }}"#
+        ));
+        if !setup.mechanisms_of(&[mechanism]).contains(&mechanism) {
+            continue;
+        }
+        let mut session = setup.start(mechanism, &[]);
+        session.handshake().unwrap();
+        for tool in ["a", "b", "c"] {
+            for peer in [first, second] {
+                let (_, said) = session.call(tool, &dial(peer));
+                let wanted = if open.contains(&(tool, peer)) {
+                    "ok"
+                } else {
+                    "PermissionError"
+                };
+                assert_eq!(said, wanted, "{mechanism}: {tool} {peer}");
+            }
+        }
+        let end = session.finish();
+        assert!(end.success, "{mechanism}: {}", end.stderr);
+    }
+}
+
+/// A rule that one of the processes could not have stops all of them, with
+/// what to write instead.
+#[test]
+fn a_network_rule_that_cannot_be_kept_stops_the_launch() {
+    let setup = Setup::new(
+        r#"workers "split" control="a"
+    tool "a" { filesystem { allow "DIR/a" mode="write" argument=#false } }
+    tool "b" { network { inbound allow=#true } }"#,
+    );
+    for mechanism in MECHANISMS.1.iter().copied() {
+        let mut session = setup.start(mechanism, &["mark"]);
+        assert!(session.handshake().is_none());
+        let end = session.finish();
+        assert!(!end.success);
+        assert!(!setup.root.join("a/started").exists(), "{mechanism}");
+        if mechanism == "psec" {
+            // Refused when the policy is loaded.
+            assert!(end.stderr.contains("no ingress rules"), "{}", end.stderr);
+            continue;
+        }
+        for part in ["worker 'b' ", "accept connections", "remove 'inbound"] {
+            assert!(end.stderr.contains(part), "{mechanism}: {}", end.stderr);
+        }
+        assert_eq!(end.statuses(), ["a failed", "b not_started"]);
+        let plan = setup.command("plan", &choose(mechanism), &[]).output();
+        let plan = String::from_utf8(plan.unwrap().stdout).unwrap();
+        assert!(plan.contains(r#""status":"blocked""#), "{plan}");
+        assert!(plan.contains("worker 'b' "), "{plan}");
+    }
+}
+
+/// A `deny` that the mechanism would lose stops the launch. One that it
+/// keeps holds for its own tool only.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_deny_beside_an_open_port_is_kept_or_stops_the_launch() {
+    let Some(peer) = peer() else {
+        return;
+    };
+    let (ip, port) = (peer.ip(), peer.port());
+    let setup = Setup::new(&format!(
+        r#"workers "split" control="a"
+    tool "a" {{ filesystem {{ allow "DIR/a" mode="write" argument=#false }} }}
+    tool "b" {{ network {{ allow host="*" port={port} argument=#false; deny cidr="{ip}/32" }} }}
+    tool "c" {{ network {{ allow host="*" port={port} argument=#false }} }}"#
+    ));
+    let mut session = setup.start("native", &["mark"]);
+    assert!(session.handshake().is_none());
+    let end = session.finish();
+    assert!(!end.success);
+    assert!(end.stderr.contains(&format!("{ip}/32")), "{}", end.stderr);
+    assert!(!setup.root.join("a/started").exists());
+
+    if setup.mechanisms_of(&["namespaced"]).is_empty() {
+        return;
+    }
+    let mut session = setup.start("namespaced", &[]);
+    session.handshake().unwrap();
+    assert_eq!(session.call("c", &dial(peer)).1, "ok");
+    assert_ne!(session.call("b", &dial(peer)).1, "ok");
+    let end = session.finish();
+    assert!(end.success, "{}", end.stderr);
+    let denied = |line: &&str| {
+        line.contains(r#""event_type":"sandbox.network_denied""#)
+            && line.contains(r#""worker":"b""#)
+    };
+    let audit = std::fs::read_to_string(setup.root.join("audit.jsonl")).unwrap();
+    assert!(audit.lines().any(|line| denied(&line)), "{audit}");
+}
+
+/// Two tools may connect anywhere and only one of them may accept
+/// connections. Where a mechanism cannot keep the two apart, none of the
+/// processes starts. One process for all tools may do both.
+#[test]
+fn tools_that_differ_only_in_accepting_connections() {
+    let tools = r#"
+    tool "a" { filesystem { allow "DIR/a" mode="write" argument=#false } }
+    tool "b" { network { allow host="*" argument=#false; inbound allow=#true } }
+    tool "c" { network { allow host="*" argument=#false } }"#;
+    for (workers, count) in [
+        ("workers \"split\" control=\"a\"", 3),
+        ("workers \"shared\"", 1),
+    ] {
+        let setup = Setup::new(&format!("{workers}{tools}"));
+        for mechanism in MECHANISMS.1.iter().copied() {
+            let reason = match (mechanism, count) {
+                // Refused when the policy is loaded.
+                ("psec", _) => "cannot express unrestricted outbound egress",
+                ("native" | "namespaced", _) => "cannot be allowed to accept connections",
+                ("appcontainer", 3) => "worker 'c' may connect to any destination only if",
+                _ => "",
+            };
+            let case = format!("{mechanism}, {workers}");
+            if reason.is_empty() {
+                if !setup.mechanisms_of(&[mechanism]).contains(&mechanism) {
+                    continue;
+                }
+                let mut session = setup.start(mechanism, &[]);
+                session.handshake().unwrap();
+                let mut processes = ["a", "b", "c"].map(|tool| session.call(tool, "").0);
+                processes.sort_unstable();
+                let distinct = 1 + processes.windows(2).filter(|p| p[0] != p[1]).count();
+                assert_eq!(distinct, count, "{case}");
+                // Nothing answers, and one that may not connect is told at once.
+                #[cfg(windows)]
+                for tool in ["a", "b", "c"] {
+                    let (_, said) = session.call(tool, &dial("192.0.2.1:443"));
+                    assert_ne!(said, "PermissionError", "{case}: {tool}");
+                }
+                let end = session.finish();
+                assert!(end.success, "{case}: {}", end.stderr);
+                continue;
+            }
+            let mut session = setup.start(mechanism, &["mark"]);
+            assert!(session.handshake().is_none(), "{case}");
+            let end = session.finish();
+            assert!(!end.success, "{case}");
+            assert!(end.stderr.contains(reason), "{case}: {}", end.stderr);
+            assert!(!setup.root.join("a/started").exists(), "{case}");
+            if mechanism != "psec" {
+                let plan = setup.command("plan", &choose(mechanism), &[]).output();
+                let plan = String::from_utf8(plan.unwrap().stdout).unwrap();
+                assert!(plan.contains(r#""status":"blocked""#), "{case}: {plan}");
+            }
+        }
     }
 }
 

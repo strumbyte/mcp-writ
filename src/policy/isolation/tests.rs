@@ -199,6 +199,179 @@ fn a_split_policy_starts_only_where_the_processes_stay_apart() {
     assert!(err.to_string().contains("'dns-gate'"), "{err}");
 }
 
+/// The reason for each tool, `a` with `network` and `b` without.
+#[test]
+fn each_mechanism_names_the_network_rules_it_cannot_keep() {
+    const LIMITED: &str = "cannot be limited to";
+    const LISTEN: &str = "accept connections";
+    const LOCAL: &str = "on all loopback addresses";
+    const EXCEPT: &str = "cannot be kept from single destinations";
+    let windows = target(TargetOs::Windows);
+    let targets = [
+        target(TargetOs::Linux),
+        target(TargetOs::MacOs),
+        windows
+            .clone()
+            .with_native_windows_mechanism(WindowsNativeMechanism::AppContainer),
+        windows.with_native_windows_mechanism(WindowsNativeMechanism::Psec),
+    ];
+    // Linux, macOS, AppContainer, PSEC. `None`: starts as far as the policy
+    // tells. `load`: refused before.
+    let load = Some("load");
+    let cases = [
+        ("", [None; 4]),
+        (r#"deny host="*""#, [None; 4]),
+        (
+            r#"allow host="192.0.2.1""#,
+            [None, Some(LIMITED), load, None],
+        ),
+        (
+            r#"allow host="192.0.2.1" port=443"#,
+            [None, Some(LIMITED), load, load],
+        ),
+        (
+            r#"allow host="a.test" port=443"#,
+            [None, Some(LIMITED), load, load],
+        ),
+        (
+            r#"allow host="localhost" port=8080"#,
+            [None, None, load, load],
+        ),
+        (
+            r#"allow host="localhost" port=8080 proto="any""#,
+            [None, Some(LIMITED), load, load],
+        ),
+        (
+            r#"allow host="localhost" port=8080; deny host="192.0.2.1"; deny host="a.test""#,
+            [None, None, load, load],
+        ),
+        (
+            r#"allow host="localhost" port=8080; deny cidr="127.0.0.0/8""#,
+            [None, Some(LOCAL), load, load],
+        ),
+        (
+            r#"allow host="localhost" port=8080; deny cidr="0.0.0.0/0""#,
+            [None, Some(LOCAL), load, load],
+        ),
+        (
+            r#"allow host="localhost" port=8080; deny host="::1""#,
+            [None, Some(LOCAL), load, load],
+        ),
+        (
+            r#"allow host="localhost" port=8080; deny cidr="::ffff:127.0.0.1/128""#,
+            [None, Some(LOCAL), load, load],
+        ),
+        (
+            r#"allow host="127.0.0.1" port=8080; deny host="localhost""#,
+            [None, Some(LOCAL), load, load],
+        ),
+        (
+            r#"allow host="*" port=443"#,
+            [None, Some(LIMITED), load, load],
+        ),
+        (r#"allow host="*""#, [None, None, Some(LISTEN), load]),
+        (
+            r#"allow host="*"; deny host="a.test""#,
+            [None, Some(EXCEPT), Some(EXCEPT), load],
+        ),
+        (
+            r#"inbound allow=#true"#,
+            [Some(LISTEN), Some(LISTEN), Some(LISTEN), load],
+        ),
+        (
+            r#"allow host="*"; inbound allow=#true"#,
+            [Some(LISTEN), None, None, load],
+        ),
+        (
+            r#"allow host="*"; deny host="a.test"; inbound allow=#true"#,
+            [Some(LISTEN), Some(LISTEN), Some(LISTEN), load],
+        ),
+    ];
+    for (at, (network, expected)) in cases.iter().enumerate() {
+        let text = two(
+            "workers \"split\" control=\"b\"",
+            &format!("network {{ {network} }}"),
+            "",
+        );
+        for (to, expected) in targets.iter().zip(expected) {
+            let mechanism = to.effective_windows_mechanism();
+            let case = format!("{network} on {} {mechanism:?}", to.workload_os.name());
+            let policy = match load_case(&format!("mechanisms_{at}"), &text, to) {
+                Ok(policy) => policy,
+                Err(e) => {
+                    assert_eq!(*expected, load, "{case}: {e}");
+                    continue;
+                }
+            };
+            launch::check_launch(&policy, to).unwrap();
+            let processes = launch::processes(&policy, to).unwrap();
+            let processes = processes
+                .iter()
+                .map(|p| (p.worker.as_deref().unwrap(), &p.policy));
+            let found = launch::network_refusal(processes, to);
+            match (expected, &found) {
+                (None, None) => {}
+                (Some(text), Some(found)) => {
+                    assert!(found.starts_with("worker 'a' "), "{case}: {found}");
+                    assert!(found.contains(text), "{case}: {found}");
+                }
+                _ => panic!("{case}: {found:?}"),
+            }
+        }
+    }
+
+    // What the whole server may do is given to each of its processes. In a
+    // container the runner decides.
+    let text = "policy version=4\nserver \"s\" {\n\
+                runtime { network { inbound allow=#true } }\ntool \"a\" {}\n}\n";
+    let policy = load_case("mechanisms_runtime", text, &targets[0]).unwrap();
+    let container = ExecutionTarget {
+        substrate: crate::execution::ExecutionSubstrate::Container,
+        ..target(TargetOs::Linux)
+    };
+    for (to, refused) in [(&targets[0], true), (&container, false)] {
+        let processes = launch::processes(&policy, to).unwrap();
+        let processes = processes.iter().map(|p| ("a", &p.policy));
+        assert_eq!(launch::network_refusal(processes, to).is_some(), refused);
+    }
+}
+
+fn load_case(label: &str, text: &str, to: &ExecutionTarget) -> Result<Policy, String> {
+    load(label, text, to).map(|(policy, _)| policy)
+}
+
+#[test]
+fn a_container_does_not_limit_the_network_of_a_tool() {
+    let text =
+        "policy version=4\nserver \"s\" { tool \"a\" { network { allow host=\"a.test\" } } }\n";
+    let to = target(TargetOs::Linux);
+    let policy = load_case("container_network", text, &to).unwrap();
+    launch::check_launch(&policy, &to).unwrap();
+    let container = ExecutionTarget {
+        substrate: crate::execution::ExecutionSubstrate::Container,
+        ..to
+    };
+    for refused in [
+        launch::check_launch(&policy, &container),
+        launch::check_guest_launch(&policy),
+    ] {
+        let reason = refused.unwrap_err().to_string();
+        assert!(
+            reason.contains("tool 'a' allows network access"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn a_container_still_starts_older_versions_with_network_rules() {
+    let text =
+        "policy version=3\nserver \"s\" { tool \"a\" { network { allow host=\"a.test\" } } }\n";
+    let policy = load_case("container_v3", text, &target(TargetOs::Linux)).unwrap();
+    assert!(policy.tools[0].network.is_some());
+    launch::check_guest_launch(&policy).unwrap();
+}
+
 /// Two tools, `extra` in the server block, `a`/`b` in the tools.
 fn two(extra: &str, a: &str, b: &str) -> String {
     format!(

@@ -9,7 +9,8 @@ use crate::error::PolicyError;
 use crate::execution::{ExecutionTarget, TargetOs, WindowsNativeMechanism};
 use crate::pathutil::first_wildcard_name;
 use crate::policy::isolation::carve::pattern::{DenyPattern, DenyShape};
-use crate::policy::isolation::launch::{ProcessPlan, check_launch};
+use crate::policy::isolation::launch::{ProcessPlan, check_launch, network_refusal};
+use crate::policy::isolation::network;
 use crate::policy::isolation::overlap::PathSpace;
 use crate::policy::isolation::plan::{CHILD_PROCESSES, IsolationPlan, WorkerPlan, plan_policy};
 use crate::policy::validator::validate_policy_for_target;
@@ -26,8 +27,14 @@ pub(crate) fn record(
     let plan = plan_policy(policy, target)?;
     let space = PathSpace::new(target);
     let local = space.resolves();
+    let workers = plan.workers.iter();
+    let workers = workers.map(|w| (w.id.name.as_str(), &w.process_policy));
+    let launch_refusal = match check_launch(policy, target) {
+        Ok(()) => network_refusal(workers, target),
+        Err(e) => Some(e.to_string()),
+    };
     Ok(Some(WorkerPlanRecord {
-        launch_refusal: check_launch(policy, target).err().map(|e| e.to_string()),
+        launch_refusal,
         links_compared: local,
         notes: notes(&plan, &space),
         workers: plan.workers.iter().map(|w| worker(w, local)).collect(),
@@ -297,10 +304,7 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                     Conditional,
                     "needs the namespaced mechanism: host names, addresses and ports",
                 ),
-                (
-                    Conditional,
-                    "TCP through a proxy: host names, addresses and ports",
-                ),
+                (Conditional, "only TCP ports of this machine"),
                 (Unsupported, "all destinations or none"),
                 (Conditional, "IPv4 addresses only"),
             ],
@@ -406,27 +410,9 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
         refusals.push(e.to_string());
     }
     for worker in &plan.workers {
-        let network = &worker.process_policy.network;
-        // One denied destination is enough to need a filter.
-        let limited = network.outbound.deny_all_others || !worker.denials.is_empty();
-        let reason = match (mechanism, network.inbound.allow_listen, limited) {
-            (Mechanism::Linux | Mechanism::Psec, true, _) => {
-                "cannot be allowed to accept connections"
-            }
-            (Mechanism::Macos | Mechanism::AppContainer, true, true) => {
-                "may accept connections only if it may also connect to any destination, without \
-                 exceptions"
-            }
-            // Without a listener nothing above says that the exception is lost.
-            (Mechanism::AppContainer, false, true) if !worker.denials.is_empty() => {
-                "cannot be kept from single destinations: all of them or none"
-            }
-            (Mechanism::AppContainer, false, false) => {
-                "may connect to any destination only if it may also accept connections"
-            }
-            _ => continue,
-        };
-        refusals.push(format!("worker '{}' {reason}", worker.id.name));
+        if let Some(reason) = network::refusal(&worker.process_policy, &mechanism.target()) {
+            refusals.push(format!("worker '{}' {reason}", worker.id.name));
+        }
     }
     MechanismOutlook {
         mechanism: mechanism.name(),

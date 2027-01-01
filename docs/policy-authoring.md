@@ -519,7 +519,7 @@ Up to version 3 all tools of a server run in one process, so the OS grants every
 Version 4 declares which tools may share a process (a *worker*). **This build starts a version 4 policy only when all of the following hold;** otherwise `run` and the container commands stop with an explanation, and `check` and `plan` still show the layout:
 
 - one worker is enough (every tool has the same permissions, or `workers "shared"` accepts the sum), or it runs without a container and the workers can be kept apart (below); and
-- no tool has a `network` `allow` or `inbound`. What the whole server may reach goes into `runtime`.
+- the mechanism can enforce each tool's `network` rules (see the table below). In a container, a tool with a `network` `allow` or `inbound` is refused. What the whole server may reach goes into `runtime`.
 
 `self-test`, `dns-gate` and the proof-of-concept launchers accept versions 1–3 only. On Linux, `defaults.syscalls` must include `execve`, as before. The example below needs two workers. On Linux it starts once `defaults` has the syscalls of your server.
 
@@ -573,6 +573,32 @@ With several workers, the client still sees one server. The control worker start
 - **macOS does not keep programs in places allowed with `read` or `write` from being started.** It warns at launch. Without the permission for child processes, none can start as a new process.
 - **With PSEC, the separation has been confirmed on one Windows 11 machine (build 26300).** No other build has been tried.
 - **Containers refuse a policy that needs several workers.**
+
+**Only the worker of a tool with a `network` `allow` can connect.** Here `fetch` reaches port 443 of `api.example.com`, and `read_file` reaches nothing:
+
+```kdl
+server "files" {
+    workers "split"
+    tool "read_file" { filesystem { allow "/work/in/**" } }
+    tool "fetch" { network { allow host="api.example.com" port=443 } }
+}
+```
+
+How narrow the limit can be depends on the mechanism:
+
+| Mechanism | Destinations a worker can be limited to | `inbound allow=#true` on a tool |
+|---|---|---|
+| Linux namespaced | host names, IP addresses, CIDR ranges and ports, TCP and UDP | refused |
+| Linux native | TCP ports only (`allow host="*" port=443`), with no `deny` beside them | refused |
+| macOS | TCP ports of this machine (`allow host="localhost" port=8080`), with no `deny` for a loopback address; no others yet | only with every destination allowed and no `deny` |
+| Windows AppContainer | none: every destination or nothing | only with every destination allowed and no `deny` |
+| Windows PSEC | IPv4 addresses, on every TCP port | refused |
+
+- If one worker cannot have its rules, none is started, and the message names the worker and what to write instead. `plan` gives the same reason, and `mechanisms` in its `worker_plan` gives one for each of the four mechanisms.
+- Where destinations cannot be limited, write `allow host="*"` on the one tool that needs the network. AppContainer also needs `inbound allow=#true` on that tool. The destination is then not limited, but the other workers still cannot connect.
+- Linux and PSEC refuse `inbound allow=#true`. Use `when environment="…"` to write it for other systems only.
+- Tools put together by `"shared"` or by the same `worker` name can all reach what one of them may.
+- With PSEC, a worker that may reach any address can also send DNS queries, whatever its destinations are.
 
 A `deny` may take a part out of a wider `allow`:
 

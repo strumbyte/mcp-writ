@@ -419,7 +419,7 @@ v2 の文書を移行するには `policy version` を `3` に上げてから `m
 バージョン 4 では、プロセス（*ワーカー*）を共有してよいツールを宣言します。**このビルドが v4 のポリシーを起動するのは、次をすべて満たす場合だけです。** 満たさなければ、`run` とコンテナ系のコマンドは理由を示して停止します。その場合も、`check` と `plan` で構成を調べられます。
 
 - 1ワーカーで足りる（全ツールの権限が同じか、`workers "shared"` で権限の合計を認めている）。または、コンテナを使わず、ワーカー同士を分離できる（下記）。
-- ツールの `network` に `allow` と `inbound` がない。サーバー全体に許す宛先は `runtime` に書きます。
+- ツールごとに書いた `network` を、使う方式が強制できる（下の表）。コンテナの中では、ツールに `network` の `allow` か `inbound` があると拒否します。サーバー全体に許す宛先は `runtime` に書きます。
 
 `self-test`、`dns-gate`、試作用の起動コマンドが使えるのは v1〜v3 だけです。Linux では、これまでと同じく `defaults.syscalls` に `execve` が要ります。次の例は2ワーカーになります。Linux では、`defaults` にサーバーが使う syscall を書けば起動します。
 
@@ -473,6 +473,32 @@ server "files" {
 - **macOS では、`read` や `write` で許した場所のプログラムの起動を止められません。** 起動時に警告します。子プロセスを許さなければ、新しいプロセスとしては起動できません。
 - **PSEC で分離を確かめたのは、Windows 11 の実機1台（ビルド 26300）です。** 他の版では試していません。
 - **コンテナでは、複数のワーカーが要るポリシーを拒否します。**
+
+**通信は、許したツールのワーカーだけができます。** ツールに `network` の `allow` を書くと、そのワーカーだけが接続できます。次の例では、`fetch` だけが `api.example.com` の 443 番ポートに接続でき、`read_file` はどこにも接続できません。
+
+```kdl
+server "files" {
+    workers "split"
+    tool "read_file" { filesystem { allow "/work/in/**" } }
+    tool "fetch" { network { allow host="api.example.com" port=443 } }
+}
+```
+
+どこまで細かく限れるかは、方式で違います。
+
+| 方式 | ワーカーごとに限れる宛先 | ツールの `inbound allow=#true` |
+|---|---|---|
+| Linux namespaced | ホスト名、IP アドレス、CIDR、ポート（TCP と UDP） | 拒否 |
+| Linux native | TCP のポートだけ（`allow host="*" port=443`）。一緒に `deny` は書けない | 拒否 |
+| macOS | このマシンの TCP ポート（`allow host="localhost" port=8080`）。一緒にループバックアドレスの `deny` は書けない。ほかの宛先には、まだ限れない | 全宛先を許し、`deny` がない場合だけ |
+| Windows AppContainer | 限れない。全部か、なしか | 全宛先を許し、`deny` がない場合だけ |
+| Windows PSEC | IPv4 アドレス（TCP の全ポート） | 拒否 |
+
+- 1つのワーカーでも規則どおりに起動できなければ、どのワーカーも起動せず、ワーカー名と直し方を示します。`plan` も同じ理由を示し、`worker_plan` の `mechanisms` には4方式それぞれの理由が出ます。
+- 宛先を限れない方式で1つのツールだけに通信を許すには、そのツールに `allow host="*"` と書きます。AppContainer では、同じツールに `inbound allow=#true` も要ります。宛先の制限はなくなりますが、ほかのワーカーは通信できないままです。
+- Linux と PSEC は `inbound allow=#true` を拒否します。OS で書き分けるには `when environment="…"` を使います。
+- ワーカーを `"shared"` や同じ `worker` 名でまとめると、まとめたツールのすべてが、許した宛先に接続できます。
+- PSEC で宛先を1つでも許したワーカーは、DNS の問い合わせを宛先によらず出せます。
 
 広く許可した範囲の一部を、`deny` で除けます。
 

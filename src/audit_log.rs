@@ -199,6 +199,8 @@ impl FailureFlag {
 #[derive(Clone)]
 pub struct AuditLogger {
     inner: std::sync::Arc<AuditLoggerInner>,
+    /// Put on the events that name no process of the server themselves.
+    worker: Option<std::sync::Arc<str>>,
 }
 
 /// What `shutdown()` waits on once the intake closes — the writer's
@@ -342,6 +344,7 @@ impl AuditLogger {
                     CONTROL_QUEUE_CAPACITY,
                 )),
             }),
+            worker: None,
         })
     }
 
@@ -381,6 +384,15 @@ impl AuditLogger {
                     CONTROL_QUEUE_CAPACITY,
                 )),
             }),
+            worker: None,
+        }
+    }
+
+    /// The same log, for what happens in the process `worker` of the server.
+    pub(crate) fn for_worker(&self, worker: &str) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            worker: Some(worker.into()),
         }
     }
 
@@ -396,9 +408,12 @@ impl AuditLogger {
     /// longer stored on the event; the writer attaches its own
     /// logger's id at serialization time, so this function only
     /// accounts for the id's length in the byte-budget share.
-    fn prepare(event: &mut AuditEvent, session_id: &str) -> u32 {
+    fn prepare(&self, event: &mut AuditEvent) -> u32 {
+        if event.worker.is_none() {
+            event.worker = self.worker.as_deref().map(str::to_string);
+        }
         event.bound_wire_fields();
-        (event.wire_size() + session_id.len()).min(QUEUE_BYTE_BUDGET) as u32
+        (event.wire_size() + self.inner.session_id.len()).min(QUEUE_BYTE_BUDGET) as u32
     }
 
     /// Log an audit event. Non-blocking.
@@ -407,7 +422,7 @@ impl AuditLogger {
     /// exhausted byte budget — marks the logger unavailable instead of
     /// silently discarding the event.
     pub fn log(&self, mut event: AuditEvent) {
-        let need = Self::prepare(&mut event, &self.inner.session_id);
+        let need = self.prepare(&mut event);
         let bytes_permit = match self.inner.bytes_budget.clone().try_acquire_many_owned(need) {
             Ok(p) => p,
             Err(_) => {
@@ -507,7 +522,7 @@ impl AuditLogger {
             self.log(event);
             return Ok(());
         }
-        let need = Self::prepare(&mut event, &self.inner.session_id);
+        let need = self.prepare(&mut event);
         // Bounded backpressure: wait for byte budget, then a record
         // slot, before queueing — saturation slows the producer instead
         // of dropping the record. Cancelling the wait drops the
@@ -589,7 +604,7 @@ impl AuditLogger {
             self.log(event);
             return self.ensure_available();
         }
-        let need = Self::prepare(&mut event, &self.inner.session_id);
+        let need = self.prepare(&mut event);
         let bytes_permit = match self
             .inner
             .bytes_budget

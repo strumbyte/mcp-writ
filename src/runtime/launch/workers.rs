@@ -263,7 +263,7 @@ impl LateWorkers {
             &program.options,
             program.skip_sandbox,
             program.dry_run,
-            &self.audit,
+            &self.slot(worker, |slot| self.audit.for_worker(&slot.report.name)),
             &self.session,
         )
         .await;
