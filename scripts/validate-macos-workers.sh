@@ -2,7 +2,7 @@
 # Whether `policy version=4` holds on this Mac: that the processes of a
 # `workers "split"` server stay apart, that a server without the permission
 # starts no child process, and that a denied part of an allowed folder stays
-# closed, and that each process connects only to where its tool may. Also, that a
+# closed, and that each process connects only to where its tools may. Also, that a
 # server of an older version sees no other process. CI has no macOS runner for
 # it. Run on a Mac with rustc and cargo, connected to a network:
 #
@@ -18,6 +18,7 @@ child_ban="a_process_without_the_permission_starts_no_other"
 partial_deny="a_denied_part_stays_closed_in_a_folder_the_server_may_write"
 network=(
     each_process_connects_only_to_where_its_tool_may
+    one_process_for_all_tools_connects_only_to_where_they_may
     a_process_with_a_proxy_still_reaches_the_ports_of_this_machine_it_may
 )
 older="an_older_version_sees_no_other_process_and_copies_no_folder"
@@ -61,7 +62,7 @@ split=()
 for test in $listed; do
     case "$test" in
         "$child_ban" | "$partial_deny" | "$older") ;;
-        "${network[0]}" | "${network[1]}") ;;
+        "${network[0]}" | "${network[1]}" | "${network[2]}") ;;
         *) split+=("$test") ;;
     esac
 done
