@@ -910,6 +910,7 @@ pub(crate) fn os_limitations(
 /// `windows-appcontainer`/`windows-psec` rows of
 /// [`crate::enforcement::capability`].
 pub(crate) fn os_egress_layer_status(
+    _policy: &Policy,
     mechanism: WindowsNativeMechanism,
 ) -> (EgressLayerStatus, EgressLayerStatus) {
     match mechanism {

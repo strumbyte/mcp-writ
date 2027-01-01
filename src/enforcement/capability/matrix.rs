@@ -485,8 +485,8 @@ pub const MACOS_SBPL: MechanismCapability = MechanismCapability {
     }],
     optional: &[],
     deficiencies: &[
-        "no destination egress expressible — only loopback TCP ports (the opt-in \
-         `macos-proxy-run` route adds name+IP destination enforcement)",
+        "no destination egress expressible — only loopback TCP ports \
+         (`macos-connect-proxy` adds name+IP destination enforcement)",
         "no syscall allowlist mechanism on macOS",
         "deprecated mechanism — sandbox-exec exposes no kernel-acceptance query, \
          so the per-domain controls stay unobserved",
@@ -503,11 +503,11 @@ pub const MACOS_SBPL: MechanismCapability = MechanismCapability {
     ],
 };
 
-/// macOS opt-in: SBPL loopback pin + CONNECT proxy destination control.
+/// macOS: SBPL loopback pin + CONNECT proxy destination control.
 pub const MACOS_CONNECT_PROXY: MechanismCapability = MechanismCapability {
     id: "macos-connect-proxy",
     os: "macos",
-    selected_by: "macos-proxy-run (opt-in)",
+    selected_by: "run (a version 4 process with limited destinations), or macos-proxy-run",
     status: "opt-in",
     auto_candidate: false,
     controls: &[
@@ -565,8 +565,9 @@ pub const MACOS_CONNECT_PROXY: MechanismCapability = MechanismCapability {
         "the pin relies on deprecated sandbox-exec — same kernel-observability \
          gap as the native path",
     ],
-    select: "explicit opt-in — adds name+IP destination enforcement on macOS, \
-             where the native path has none",
+    select: "`run` picks it for each process of a version 4 policy whose allowed \
+             destinations go beyond ports of this machine, and the opt-in \
+             `macos-proxy-run` for every policy before version 4",
     refuse: &[
         "the proxy cannot bind/listen or the SBPL build fails — refused; never \
          silently substitutes the native-only path",

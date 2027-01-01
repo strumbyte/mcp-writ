@@ -25,7 +25,7 @@ use crate::policy::Policy;
 use crate::warden::SpawnOptions;
 use crate::warden::macos_sandbox::{EgressProfile, PrivateTmpDir, SpawnLiveness};
 
-use super::{PROXY_ENV_VARS, PROXY_USER, ProxyEndpoint};
+use super::{ProxyEndpoint, apply_proxy_env};
 
 /// The running workload plus the private `TMPDIR` guard that must
 /// outlive it — same ownership shape as `RunningChild`.
@@ -79,11 +79,7 @@ async fn build_proxy_command(
     crate::warden::env::apply_spawn_env(&mut cmd, &env_opts);
     // Proxy env lands on top of the policy's env so restriction-mode
     // handling stays identical; no_proxy is scrubbed rather than set.
-    let url = proxy_url(endpoint);
-    for key in PROXY_ENV_VARS {
-        cmd.env(key, &url);
-    }
-    cmd.env_remove("no_proxy").env_remove("NO_PROXY");
+    apply_proxy_env(&mut cmd, endpoint, false);
     // Same Python-venv fix the native path applies — the profile lets
     // the symlink target execute while blocking the wrapper.
     if let Some(exe) = super::super::python_executable_override(command, program) {
@@ -137,11 +133,4 @@ pub(crate) async fn spawn_proxy_child(
         liveness,
         _tmpdir: tmpdir,
     })
-}
-
-/// The proxy URL the workload's env vars receive — one value shared
-/// across [`PROXY_ENV_VARS`]; `no_proxy`/`NO_PROXY` are removed rather
-/// than set.
-fn proxy_url(endpoint: &ProxyEndpoint) -> String {
-    format!("http://{PROXY_USER}:{}@{}", endpoint.token, endpoint.addr)
 }

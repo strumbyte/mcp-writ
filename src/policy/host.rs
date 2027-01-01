@@ -392,6 +392,54 @@ pub(crate) fn analyze_policy_cidr(value: &str) -> Result<(String, Option<u16>, b
     ))
 }
 
+/// Destinations the proxy never dials, whatever the policy allows:
+/// on the host network these names address the *host's* services, not
+/// anything inside the sandbox. A CONNECT to them would turn the
+/// proxy into an SSRF relay. The input is judged as the endpoint the
+/// dial reaches — [`dialed_endpoint`] unwraps v4-mapped and NAT64
+/// well-known spellings, so `64:ff9b::127.0.0.1` cannot slip past
+/// the guard as an IPv6 destination. 6to4/Teredo spellings embed a
+/// router or client-mapped v4 — never the dialed endpoint — so they
+/// are guarded as the v6 they are.
+pub(crate) fn is_protected_dest(ip: &IpAddr) -> bool {
+    match dialed_endpoint(*ip) {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                // 0.0.0.0/8 — "this host on this network" (RFC 1122);
+                // some stacks route it to local services.
+                || v4.octets()[0] == 0
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+/// Whether [`is_protected_dest`] holds for every address of the canonical
+/// rule `range`. A range shorter than `/8` always has others.
+pub(crate) fn cidr_is_protected(range: &str) -> bool {
+    let Some((first, prefix)) = parse_policy_cidr(range) else {
+        return false;
+    };
+    let last = match first {
+        IpAddr::V4(v4) => {
+            let rest = u32::MAX.checked_shr(u32::from(prefix)).unwrap_or(0);
+            IpAddr::V4((u32::from(v4) | rest).into())
+        }
+        IpAddr::V6(v6) => {
+            let rest = u128::MAX.checked_shr(u32::from(prefix)).unwrap_or(0);
+            IpAddr::V6((u128::from(v6) | rest).into())
+        }
+    };
+    prefix >= 8 && is_protected_dest(&first) && is_protected_dest(&last)
+}
+
 /// Mask `addr` to `prefix` bits — the canonical network address of a
 /// CIDR rule.
 fn mask_cidr_addr(addr: IpAddr, prefix: u32) -> IpAddr {
@@ -1087,6 +1135,26 @@ mod tests {
         assert!(!cidr_contains("2001:db8::/32", &ip)); // family mismatch
         assert!(!cidr_contains("10.0.0.0/8", &v6));
         assert!(!cidr_contains("not-a-cidr", &ip));
+    }
+
+    #[test]
+    fn a_range_is_protected_only_as_a_whole() {
+        for (range, protected) in [
+            ("127.0.0.0/8", true),
+            ("169.254.0.0/16", true),
+            ("169.254.169.254/32", true),
+            ("224.0.0.0/8", true),
+            ("::1/128", true),
+            ("fe80::/10", true),
+            ("ff00::/8", true),
+            ("169.254.0.0/15", false),
+            ("0.0.0.0/0", false),
+            ("::/0", false),
+            ("10.0.0.0/8", false),
+            ("2001:db8::/32", false),
+        ] {
+            assert_eq!(cidr_is_protected(range), protected, "{range}");
+        }
     }
 
     #[test]

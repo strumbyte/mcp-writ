@@ -1946,6 +1946,35 @@ fn test_proxy_mode_pins_outbound_to_proxy_port() {
 }
 
 #[test]
+fn only_a_process_with_limited_destinations_is_planned_with_a_proxy() {
+    let mut policy = default_policy();
+    policy.network.outbound.allowed = vec!["api.example.com".to_string()];
+    // Before version 4 the destination is refused.
+    let planned = |policy: &Policy| {
+        let egress = EgressProfile::planned(policy);
+        sbpl_profile_with_egress(policy, "/private/tmp/mcp-writ-proxy-test", egress, &[])
+    };
+    assert!(planned(&policy).is_err());
+    policy.version = crate::policy::isolation::ISOLATION_VERSION;
+    let (_, grants) = planned(&policy).unwrap();
+    let proxy = |grants: &[ProcessGrant]| {
+        grants.iter().any(|g| {
+            matches!(&g.subject, GrantSubject::Rule { kind: "connect_proxy", name }
+                if name == "localhost (port chosen at launch)")
+        })
+    };
+    assert!(proxy(&grants), "{grants:?}");
+    policy.network.outbound.egress_rules = vec![crate::policy::EgressRule {
+        allow: true,
+        dest: crate::policy::EgressDest::Host("localhost".to_string()),
+        proto: crate::policy::EgressProto::Tcp,
+        port: Some(8080),
+    }];
+    let (sbpl, grants) = planned(&policy).unwrap();
+    assert!(!proxy(&grants) && sbpl.contains("localhost:8080"), "{sbpl}");
+}
+
+#[test]
 fn test_proxy_mode_never_widens_on_open_posture() {
     // deny_all_others=false must NOT relax the pin — the whole
     // point of the route is that the proxy decides egress.

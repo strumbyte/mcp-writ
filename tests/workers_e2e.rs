@@ -1028,7 +1028,6 @@ fn a_shared_folder_stays_open_when_one_process_ends() {
 
 /// `dial` of the server, in a form the Auditor sees no destination in: what
 /// is refused here is refused by the system.
-#[cfg(any(target_os = "linux", windows))]
 fn dial(address: impl std::fmt::Display) -> String {
     let hex: String = address
         .to_string()
@@ -1040,7 +1039,7 @@ fn dial(address: impl std::fmt::Display) -> String {
 
 /// Only the process of a tool that may connect can, and only to where that
 /// tool may.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn each_process_connects_only_to_where_its_tool_may() {
     use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
@@ -1061,15 +1060,20 @@ fn each_process_connects_only_to_where_its_tool_may() {
         });
         port
     });
-    // The native route limits ports, the other one destinations too.
-    for (mechanism, host) in [("native", "*".to_string()), ("namespaced", ip.to_string())] {
+    // The native route limits ports, the other ones destinations too.
+    let mechanisms: &[_] = if cfg!(target_os = "macos") {
+        &[("sandbox-exec", ip.to_string())]
+    } else {
+        &[("native", "*".to_string()), ("namespaced", ip.to_string())]
+    };
+    for (mechanism, host) in mechanisms {
         let setup = Setup::new(&format!(
             r#"workers "split" control="a"
     tool "a" {{}}
     tool "b" {{ network {{ allow host="{host}" port={first} argument=#false }} }}
     tool "c" {{ network {{ allow host="{host}" port={second} argument=#false }} }}"#
         ));
-        if !setup.mechanisms_of(&[mechanism]).contains(&mechanism) {
+        if !setup.mechanisms_of(&[mechanism]).contains(mechanism) {
             continue;
         }
         let mut session = setup.start(mechanism, &[]);
@@ -1084,19 +1088,24 @@ fn each_process_connects_only_to_where_its_tool_may() {
         ] {
             let (_, said) = session.call(tool, &dial(SocketAddr::new(ip, port)));
             assert_eq!(said == "ok", reached, "{mechanism}: {tool} {port}: {said}");
-            if mechanism == "native" && !reached {
+            if !reached && (*mechanism == "native" || tool == "a" && cfg!(target_os = "macos")) {
                 assert_eq!(said, "PermissionError");
             }
         }
         // The same port of a machine that the tool may not reach.
         let elsewhere = SocketAddr::from(([198, 51, 100, 7], first));
-        if mechanism == "namespaced" {
+        if *mechanism != "native" {
             assert_ne!(session.call("b", &dial(elsewhere)).1, "ok");
+        }
+        if *mechanism == "sandbox-exec" {
+            // The way around the proxy is closed.
+            let past = dial(SocketAddr::new(ip, first)).replace("dial", "dial_past");
+            assert_eq!(session.call("b", &past).1, "PermissionError");
         }
         let end = session.finish();
         assert!(end.success, "{mechanism}: {}", end.stderr);
         assert_eq!(end.statuses(), ["a exited", "b exited", "c exited"]);
-        if mechanism == "namespaced" {
+        if *mechanism != "native" {
             let found = |event: &str, worker: &str, address: SocketAddr| {
                 let parts = [
                     format!(r#""event_type":"{event}""#),
@@ -1119,7 +1128,44 @@ fn each_process_connects_only_to_where_its_tool_may() {
                 );
             }
         }
+        if *mechanism == "sandbox-exec" {
+            let numbers = r#""connect_proxy":{"proxy_lost":false,"stats":{"accepted":1,"#;
+            assert_eq!(end.report.matches(numbers).count(), 2, "{}", end.report);
+        }
     }
+}
+
+/// A port of this machine is reached without the proxy, which does not go
+/// there.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_process_with_a_proxy_still_reaches_the_ports_of_this_machine_it_may() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.write_all(b"!");
+        }
+    });
+    let port = address.port();
+    let setup = Setup::new(&format!(
+        r#"workers "split" control="a"
+    tool "a" {{ network {{ allow host="192.0.2.1" argument=#false }} }}
+    tool "b" {{ network {{
+        allow host="192.0.2.1" argument=#false
+        allow host="localhost" port={port} argument=#false
+    }} }}"#
+    ));
+    let mut session = setup.start(MECHANISMS.1[0], &[]);
+    session.handshake().unwrap();
+    let past = dial(address).replace("dial", "dial_past");
+    assert_eq!(session.call("a", &past).1, "PermissionError");
+    assert_eq!(session.call("b", &past).1, "ok");
+    for tool in ["a", "b"] {
+        assert_eq!(session.call(tool, &dial(address)).1, "status 403");
+    }
+    let end = session.finish();
+    assert!(end.success, "{}", end.stderr);
 }
 
 /// Nothing answers at the address, so a process that may connect waits in

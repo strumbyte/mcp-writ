@@ -38,17 +38,23 @@ pub(crate) struct NamespacedRuntime {
     pub proxy_finished: bool,
 }
 
-/// PR-16 — the session facts a namespaced launch needs beside the
-/// spawn config: the audit sink + correlation the proxy/DNS gate share
-/// with the session's own records, and the resolved DNS upstream.
-/// Platform-neutral so `Warden`'s spawn signatures need no `cfg`ed
-/// parameter; it is only ever populated on Linux.
-pub struct NamespacedLaunchCtx {
+/// Why a process is stopped whose egress proxy ended before it.
+#[cfg(unix)]
+pub(crate) const EGRESS_PROXY_LOST: &str =
+    "egress proxy task ended while the workload was still running (fail-closed)";
+
+/// What the egress proxy of a launch needs beside the spawn config: the
+/// audit sink + correlation the proxy/DNS gate share with the session's own
+/// records, and the resolved DNS upstream. Platform-neutral so `Warden`'s
+/// spawn signatures need no `cfg`ed parameter; it is populated for a
+/// namespaced launch on Linux, and on macOS for a process behind the CONNECT
+/// proxy.
+pub struct EgressLaunchCtx {
     /// The launch's correlation id — the proxy's `network_*` and the
     /// gate's `dns_*` records carry the same id the session's
     /// `server.*`/`guard.*` records do.
     pub launch_id: uuid::Uuid,
-    /// The DNS upstream the embedded gate forwards to — the resolved
+    /// Linux only: the DNS upstream the embedded gate forwards to — the resolved
     /// `--dns-upstream`/resolv.conf value the selection recorded.
     /// `None` runs the route without the gate: port-53 flows then fall
     /// to the ordinary IP-layer evaluator (deny-all still refuses
@@ -146,6 +152,10 @@ pub struct RunningChild {
         Option<super::super::guest_pid_namespace::GuestPidNamespace>,
     #[cfg(target_os = "macos")]
     pub(in crate::warden) _tmpdir: Option<macos_sandbox::PrivateTmpDir>,
+    /// macOS only: the process can reach the network only through it. It
+    /// stays after it was stopped, for its numbers.
+    #[cfg(target_os = "macos")]
+    pub(in crate::warden) connect_proxy: Option<super::super::macos_proxy::ConnectProxyRuntime>,
 }
 
 pub(in crate::warden) enum RunningChildInner {
@@ -155,14 +165,14 @@ pub(in crate::warden) enum RunningChildInner {
 }
 /// The result of [`RunningChild::wait_for_natural_exit`] — a natural
 /// exit, or a supervision-channel loss that demands the same teardown
-/// (a namespaced launch whose egress proxy ended while the workload
-/// still runs must be killed, not left unenforced).
+/// (a launch whose egress proxy ended while the workload still runs must
+/// be killed, not left unenforced).
 pub enum NaturalExit {
     /// The leader's own exit (or a wait error).
     Exited(std::io::Result<std::process::ExitStatus>),
     /// A hard supervision dependency ended while the workload was
     /// still alive — the string names the channel for the report.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     SupervisionLost(&'static str),
 }
 
@@ -456,7 +466,7 @@ impl RunningChild {
         self.unotify_listener.take()
     }
 
-    /// Completes `plan` with what the namespaced route counted. The last
+    /// Completes `plan` with what the egress proxy counted. The last
     /// point at which its numbers move is the end of the child.
     pub(crate) fn record_proxy(&mut self, plan: &mut crate::enforcement::EnforcementPlan) {
         #[cfg(target_os = "linux")]
@@ -468,8 +478,33 @@ impl RunningChild {
             session.proxy_lost = source.proxy_lost.load(std::sync::atomic::Ordering::Relaxed);
             session.stats = Some(source.stats.snapshot());
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            self.refresh_proxy_state();
+            if let Some(proxy) = &self.connect_proxy
+                && let Some(mechanism) = plan.mechanism.as_mut()
+            {
+                mechanism.connect_proxy = Some(proxy.session());
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = plan;
+    }
+
+    /// Whether the egress proxy ended while the process was still running.
+    #[cfg(unix)]
+    pub(crate) fn egress_proxy_lost(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self
+            .namespaced_report_source()
+            .is_some_and(|source| source.proxy_lost.load(std::sync::atomic::Ordering::Relaxed));
+        #[cfg(target_os = "macos")]
+        {
+            self.refresh_proxy_state();
+            self.connect_proxy.as_ref().is_some_and(|p| p.is_lost())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        false
     }
 
     /// The namespaced session's report source (`Some` only for a
@@ -502,6 +537,18 @@ impl RunningChild {
         {
             ns.proxy_lost
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    pub(crate) fn refresh_proxy_state(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(proxy) = &self.connect_proxy
+            && proxy.has_ended()
+            && !self.reaped
+            && matches!(self.exited_unreaped(), Ok(false))
+        {
+            proxy.mark_lost();
         }
     }
 
@@ -623,13 +670,13 @@ impl RunningChild {
     }
 
     pub async fn kill(&mut self) -> std::io::Result<()> {
-        // Namespaced supervision ends with the kill decision: abort the
+        // Supervision ends with the kill decision: abort the egress
         // proxy and close the TUN now — not at Drop — so a killed
         // workload's egress device dies with the kill rather than at
         // report-write time. The abort is awaited so the task cannot
         // still be mid-commit when the audit sink's teardown runs.
-        #[cfg(target_os = "linux")]
-        self.quiesce_namespaced_proxy().await;
+        #[cfg(unix)]
+        self.quiesce_proxy().await;
         #[cfg(target_os = "linux")]
         if let Some(lifetime) = &self.namespaced_lifetime_boundary {
             lifetime.terminate();
@@ -835,10 +882,7 @@ impl RunningChild {
             }
             if ns.proxy_finished {
                 if ns.proxy_lost.load(std::sync::atomic::Ordering::Relaxed) {
-                    return NaturalExit::SupervisionLost(
-                        "egress proxy task ended while the workload was still \
-                         running (fail-closed)",
-                    );
+                    return NaturalExit::SupervisionLost(EGRESS_PROXY_LOST);
                 }
                 // The first wait classified proxy completion as ordinary
                 // post-exit teardown. Its JoinHandle is consumed now, so later
@@ -894,10 +938,7 @@ impl RunningChild {
                         ns.proxy_lost
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    return NaturalExit::SupervisionLost(
-                        "egress proxy task ended while the workload was still \
-                         running (fail-closed)",
-                    );
+                    return NaturalExit::SupervisionLost(EGRESS_PROXY_LOST);
                 }
                 NsWait::Status(status) => return NaturalExit::Exited(status),
             }
@@ -916,7 +957,23 @@ impl RunningChild {
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         if !self.reaped {
-            self.sweep_group_after_exit(exit_observed).await;
+            let mut swept = false;
+            #[cfg(target_os = "macos")]
+            if let Some(proxy) = &self.connect_proxy {
+                tokio::select! {
+                    () = self.sweep_group_after_exit(exit_observed) => swept = true,
+                    () = proxy.ended() => {
+                        // With the process gone, the end of its proxy is no loss.
+                        if !matches!(self.exited_unreaped(), Ok(true)) {
+                            proxy.mark_lost();
+                            return NaturalExit::SupervisionLost(EGRESS_PROXY_LOST);
+                        }
+                    }
+                }
+            }
+            if !swept {
+                self.sweep_group_after_exit(exit_observed).await;
+            }
         }
         let status = match &mut self.inner {
             RunningChildInner::Tokio(child) => child.wait().await,
@@ -952,15 +1009,14 @@ impl RunningChild {
         NaturalExit::Exited(status)
     }
 
-    /// Stop a namespaced launch's egress proxy deterministically:
-    /// abort the task and await its cancellation, then close the
-    /// parent's TUN handle. Wait paths call this before audit-sink
+    /// Stop a launch's egress proxy deterministically: abort the task
+    /// and await its cancellation, then close the parent's TUN handle of
+    /// a namespaced one. Wait paths call this before audit-sink
     /// teardown so a late proxy commit cannot race the channel close
     /// (a `channel_closed` commit error would read as an audit fault
-    /// when it is really teardown ordering). No-op on non-Linux,
-    /// non-namespaced launches, and after a previous `kill`/`quiesce`
+    /// when it is really teardown ordering). No-op for a launch without one, and after a previous `kill`/`quiesce`
     /// already took the runtime.
-    pub(crate) async fn quiesce_namespaced_proxy(&mut self) {
+    pub(crate) async fn quiesce_proxy(&mut self) {
         #[cfg(target_os = "linux")]
         {
             // Keep the runtime installed across the await: cancellation can
@@ -974,6 +1030,10 @@ impl RunningChild {
             if let Some(ns) = self.namespaced.take() {
                 drop(ns.tun);
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(proxy) = self.connect_proxy.as_mut() {
+            proxy.stop().await;
         }
     }
 

@@ -7,6 +7,8 @@ use crate::enforcement::{LaunchOutcome, LaunchReport};
 use crate::error::AuditorError;
 use crate::runtime::lifecycle::{self, SessionAuditContext};
 use crate::stop_signal::{StopSignal, StopSignals};
+#[cfg(unix)]
+use crate::warden::EGRESS_PROXY_LOST;
 use crate::warden::{ExitObserved, RunningChild};
 
 /// How [`wait_for_shutdown`] reacts to termination signals.
@@ -256,9 +258,9 @@ async fn settle_outcome(
             // The deadline may have elapsed during the sweep of an already
             // exited leader. Reap it without discarding its original status.
             let natural_exit = child.wait_for_natural_exit().await;
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(unix))]
             let crate::warden::NaturalExit::Exited(status) = natural_exit;
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             let status = match natural_exit {
                 crate::warden::NaturalExit::Exited(status) => status,
                 crate::warden::NaturalExit::SupervisionLost(reason) => {
@@ -319,26 +321,26 @@ async fn settle_outcome(
 }
 
 async fn settle_relay_exit(child: &mut RunningChild, relay_code: i32) -> (i32, LaunchOutcome) {
-    #[cfg(target_os = "linux")]
-    if namespaced_proxy_lost(child) {
+    #[cfg(unix)]
+    if child.egress_proxy_lost() {
         return supervision_lost_settlement();
     }
     let settled = settled_exit_status(child).await;
     let settled_result = settle_outcome(child, relay_code, settled).await;
-    #[cfg(target_os = "linux")]
-    if namespaced_proxy_lost(child) {
+    #[cfg(unix)]
+    if child.egress_proxy_lost() {
         return supervision_lost_settlement();
     }
     settled_result
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn supervision_lost_settlement() -> (i32, LaunchOutcome) {
     (
         1,
         LaunchOutcome {
             status: "failed",
-            detail: Some(NAMESPACED_PROXY_LOST.to_string()),
+            detail: Some(EGRESS_PROXY_LOST.to_string()),
             exit_code: Some(1),
         },
     )
@@ -516,23 +518,11 @@ async fn audit_failed_exit(
     .await
 }
 
-/// PR-16 — a namespaced launch's egress proxy ending while the
-/// workload still runs is a supervision loss: kill the workload
-/// (fail-closed), record the session outcome, exit nonzero. There is
-/// no degraded mode to continue under — the TUN is the workload's
-/// only egress and its evaluator is gone.
-#[cfg(target_os = "linux")]
-const NAMESPACED_PROXY_LOST: &str = "egress proxy task ended while the workload was still \
-                                     running (fail-closed)";
-
-#[cfg(target_os = "linux")]
-fn namespaced_proxy_lost(child: &mut RunningChild) -> bool {
-    child
-        .namespaced_report_source()
-        .is_some_and(|source| source.proxy_lost.load(std::sync::atomic::Ordering::Relaxed))
-}
-
-#[cfg(target_os = "linux")]
+/// The egress proxy ending while the workload still runs is a supervision
+/// loss: kill the workload (fail-closed), record the session outcome, exit
+/// nonzero. There is no degraded mode to continue under — the proxy is the
+/// workload's only way out and its evaluator is gone.
+#[cfg(unix)]
 async fn supervision_lost_exit(
     mut child: RunningChild,
     relay: &mut JoinHandle<Result<(), AuditorError>>,
@@ -935,15 +925,15 @@ async fn wait_interruptible(
             &withheld_relay,
             leader_exited,
         ) => {
-            #[cfg(target_os = "linux")]
-            if namespaced_proxy_lost(&mut child) {
+            #[cfg(unix)]
+            if child.egress_proxy_lost() {
                 return supervision_lost_exit(
                     child,
                     &mut auditor_handle,
                     audit_logger,
                     session,
                     report,
-                    NAMESPACED_PROXY_LOST,
+                    EGRESS_PROXY_LOST,
                 )
                 .await;
             }
@@ -956,7 +946,7 @@ async fn wait_interruptible(
             // the relay's win must not swallow a concurrent signal.
             tokio::select! {
                 (code, outcome) = settle_relay_exit(&mut child, relay_code) => {
-                    child.quiesce_namespaced_proxy().await;
+                    child.quiesce_proxy().await;
                     finish_session(child, &audit_logger, session, "auditor_closed", report, outcome, code).await
                 }
                 signal = stop.recv() => {
@@ -967,7 +957,7 @@ async fn wait_interruptible(
         status = child.wait_for_natural_exit_observing(&exit_observed) => {
             match status {
                 crate::warden::NaturalExit::Exited(Ok(s)) => {
-                    child.quiesce_namespaced_proxy().await;
+                    child.quiesce_proxy().await;
                     let (code, outcome) = tokio::select! {
                         result = drain_after_child_exit(
                             &mut auditor_handle,
@@ -990,10 +980,10 @@ async fn wait_interruptible(
                         detail: Some(format!("error waiting for child: {e}")),
                         exit_code: Some(1),
                     };
-                    child.quiesce_namespaced_proxy().await;
+                    child.quiesce_proxy().await;
                     finish_session(child, &audit_logger, session, "wait_error", report, outcome, 1).await
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 crate::warden::NaturalExit::SupervisionLost(reason) => {
                     supervision_lost_exit(child, &mut auditor_handle, audit_logger, session, report, reason).await
                 }
@@ -1037,15 +1027,15 @@ async fn wait_pid1_unix(
             &withheld_relay,
             leader_exited,
         ) => {
-            #[cfg(target_os = "linux")]
-            if namespaced_proxy_lost(&mut child) {
+            #[cfg(unix)]
+            if child.egress_proxy_lost() {
                 return supervision_lost_exit(
                     child,
                     &mut auditor_handle,
                     audit_logger,
                     session,
                     report,
-                    NAMESPACED_PROXY_LOST,
+                    EGRESS_PROXY_LOST,
                 )
                 .await;
             }
@@ -1059,7 +1049,7 @@ async fn wait_pid1_unix(
             // SIGINT; they take the same forward-and-report path.
             tokio::select! {
                 (code, outcome) = settle_relay_exit(&mut child, relay_code) => {
-                    child.quiesce_namespaced_proxy().await;
+                    child.quiesce_proxy().await;
                     finish_session(child, &audit_logger, session, "auditor_closed", report, outcome, code).await
                 }
                 _ = sigterm.recv() => {
@@ -1075,7 +1065,7 @@ async fn wait_pid1_unix(
         status = child.wait_for_natural_exit_observing(&exit_observed) => {
             match status {
                 crate::warden::NaturalExit::Exited(Ok(s)) => {
-                    child.quiesce_namespaced_proxy().await;
+                    child.quiesce_proxy().await;
                     let (code, outcome) = tokio::select! {
                         result = drain_after_child_exit(
                             &mut auditor_handle,
@@ -1101,10 +1091,10 @@ async fn wait_pid1_unix(
                         detail: Some(format!("error waiting for child: {e}")),
                         exit_code: Some(1),
                     };
-                    child.quiesce_namespaced_proxy().await;
+                    child.quiesce_proxy().await;
                     finish_session(child, &audit_logger, session, "wait_error", report, outcome, 1).await
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 crate::warden::NaturalExit::SupervisionLost(reason) => {
                     supervision_lost_exit(child, &mut auditor_handle, audit_logger, session, report, reason).await
                 }
@@ -1200,7 +1190,7 @@ async fn signal_forward_exit(
     report: Option<ReportTarget>,
 ) -> i32 {
     let (status, natural) = forward_signal_with_grace(&mut child, sig, sig_name).await;
-    child.quiesce_namespaced_proxy().await;
+    child.quiesce_proxy().await;
     // A grace-expired SIGKILL reports the signal's policy code —
     // never the observed 137 the kill itself produced.
     let code = match (status, natural) {
@@ -1284,7 +1274,7 @@ async fn forward_signal_with_grace(
         // The supervision channel died mid-grace — the kill below is
         // already the required response; the session outcome records
         // the loss via `result.detail` downstream.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         Ok(crate::warden::NaturalExit::SupervisionLost(reason)) => {
             tracing::error!("{reason}");
             let _ = child.kill().await;

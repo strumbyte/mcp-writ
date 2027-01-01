@@ -202,7 +202,8 @@ fn a_split_policy_starts_only_where_the_processes_stay_apart() {
 /// The reason for each tool, `a` with `network` and `b` without.
 #[test]
 fn each_mechanism_names_the_network_rules_it_cannot_keep() {
-    const LIMITED: &str = "cannot be limited to";
+    const UDP: &str = "only for TCP";
+    const NO_PORT: &str = "only a port of this machine";
     const LISTEN: &str = "accept connections";
     const EXCEPT: &str = "cannot be kept from single destinations";
     let windows = target(TargetOs::Windows);
@@ -220,17 +221,28 @@ fn each_mechanism_names_the_network_rules_it_cannot_keep() {
     let cases = [
         ("", [None; 4]),
         (r#"deny host="*""#, [None; 4]),
-        (
-            r#"allow host="192.0.2.1""#,
-            [None, Some(LIMITED), load, None],
-        ),
+        (r#"allow host="192.0.2.1""#, [None, None, load, None]),
         (
             r#"allow host="192.0.2.1" port=443"#,
-            [None, Some(LIMITED), load, load],
+            [None, None, load, load],
+        ),
+        (r#"allow host="a.test" port=443"#, [None, None, load, load]),
+        (
+            r#"allow host="a.test" proto="any""#,
+            [None, Some(UDP), load, load],
+        ),
+        (r#"allow cidr="192.0.2.0/24""#, [None, None, load, load]),
+        (
+            r#"allow host="localhost""#,
+            [None, Some(NO_PORT), load, load],
         ),
         (
-            r#"allow host="a.test" port=443"#,
-            [None, Some(LIMITED), load, load],
+            r#"allow cidr="127.0.0.0/8" port=8080"#,
+            [None, Some(NO_PORT), load, load],
+        ),
+        (
+            r#"allow host="169.254.169.254""#,
+            [None, Some(NO_PORT), load, None],
         ),
         (
             r#"allow host="localhost" port=8080"#,
@@ -238,16 +250,13 @@ fn each_mechanism_names_the_network_rules_it_cannot_keep() {
         ),
         (
             r#"allow host="localhost" port=8080 proto="any""#,
-            [None, Some(LIMITED), load, load],
+            [None, Some(UDP), load, load],
         ),
-        (
-            r#"allow host="*" port=443"#,
-            [None, Some(LIMITED), load, load],
-        ),
+        (r#"allow host="*" port=443"#, [None, None, load, load]),
         (r#"allow host="*""#, [None, None, Some(LISTEN), load]),
         (
             r#"allow host="*"; deny host="a.test""#,
-            [None, Some(EXCEPT), Some(EXCEPT), load],
+            [None, None, Some(EXCEPT), load],
         ),
         (
             r#"inbound allow=#true"#,
@@ -285,6 +294,21 @@ fn each_mechanism_names_the_network_rules_it_cannot_keep() {
                 .map(|p| (p.worker.as_deref().unwrap(), &p.policy));
             let found = launch::network_refusal(processes, to);
             match (expected, &found) {
+                // What `sandbox-exec` does by itself needs no proxy.
+                (None, None) if to.workload_os == TargetOs::MacOs => {
+                    let by_itself = ["", r#"deny host="*""#, r#"allow host="*""#];
+                    let plain = by_itself.contains(network)
+                        || network.contains("localhost")
+                        || network.contains("inbound");
+                    let workers = launch::processes(&policy, to).unwrap();
+                    let is_a = |w: &&launch::ProcessPlan| w.worker.as_deref() == Some("a");
+                    let worker = workers.iter().find(is_a).unwrap();
+                    assert_eq!(
+                        super::network::needs_proxy(&worker.policy),
+                        !plain,
+                        "{case}"
+                    );
+                }
                 (None, None) => {}
                 (Some(text), Some(found)) => {
                     assert!(found.starts_with("worker 'a' "), "{case}: {found}");

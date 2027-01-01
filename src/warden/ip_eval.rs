@@ -136,7 +136,7 @@ impl IpLayerEvaluator {
     /// evaluated — but UDP has no proxy path at all (the SBPL profile
     /// denies it outright), so a UDP-capable allow rule is dead policy
     /// rather than a visibility gap and the warning says so.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
     pub fn new_connect_proxy(outbound: &OutboundPolicy) -> Result<Self, String> {
         Self::build(outbound, Context::ConnectProxy)
     }

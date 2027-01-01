@@ -565,7 +565,7 @@ impl Warden {
         argv: &[String],
         opts: &SpawnOptions,
         dry_run: bool,
-        ns_ctx: Option<NamespacedLaunchCtx>,
+        ns_ctx: Option<EgressLaunchCtx>,
     ) -> SpawnAttempt {
         self.spawn_child_async_impl(Some(program), argv, opts, dry_run, None, ns_ctx)
             .await
@@ -597,12 +597,13 @@ impl Warden {
         opts: &SpawnOptions,
         dry_run: bool,
         unotify_nrs: Option<&[u32]>,
-        ns_ctx: Option<NamespacedLaunchCtx>,
+        ns_ctx: Option<EgressLaunchCtx>,
     ) -> SpawnAttempt {
         // Consulted only by the Linux arms — the seccomp
         // user-notification stage and the namespaced launch context
         // do not exist elsewhere.
         let _ = unotify_nrs;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = ns_ctx;
         if argv.is_empty() {
             return SpawnAttempt::err(
@@ -819,6 +820,7 @@ impl Warden {
                 ),
                 (&'static str, WardenError),
             >;
+            let mut connect_proxy = None;
             let prepared = (|| -> Prepared {
                 // The policy refusal reuses the same report arm as a
                 // prepare failure: macOS carries no descendant-lifetime
@@ -904,10 +906,27 @@ impl Warden {
                         }
                     }
                 }
+                let egress = if self.uses_connect_proxy() {
+                    let started = ns_ctx
+                        .ok_or_else(|| {
+                            WardenError::sandbox_setup(
+                                crate::error::SandboxStage::Policy,
+                                "destinations can be limited on macOS only for a server that \
+                                 'run' starts",
+                            )
+                        })
+                        .and_then(|ctx| super::macos_proxy::start(&self.policy, ctx))
+                        .map_err(|e| ("the CONNECT proxy could not be started", e))?;
+                    let proxy_port = started.0.addr.port();
+                    connect_proxy = Some(started);
+                    macos_sandbox::EgressProfile::ConnectProxy { proxy_port }
+                } else {
+                    macos_sandbox::EgressProfile::Native
+                };
                 let (sbpl, mut grants) = macos_sandbox::sbpl_profile_for_spawn(
                     &self.policy,
                     tmpdir.path().to_string_lossy().as_ref(),
-                    macos_sandbox::EgressProfile::Native,
+                    egress,
                     &opts.exec_map_dirs,
                     &opts.server_code,
                     opts.discovery_grants.as_ref(),
@@ -970,6 +989,14 @@ impl Warden {
                 env_opts.tmpdir = Some(tmpdir.path().to_path_buf());
             }
             apply_spawn_env(&mut cmd, &env_opts);
+            let connect_proxy = connect_proxy.map(|(endpoint, runtime)| {
+                let rules = self.policy.network.outbound.egress_rules();
+                let direct_loopback = rules
+                    .iter()
+                    .any(|r| r.allow && crate::policy::isolation::network::is_local_port(r));
+                super::macos_proxy::apply_proxy_env(&mut cmd, &endpoint, direct_loopback);
+                runtime
+            });
             if let Some(dir) = &opts.cwd {
                 cmd.current_dir(dir);
             }
@@ -1113,6 +1140,7 @@ impl Warden {
                                 post_exit_sweep_second: None,
                                 inner: RunningChildInner::Tokio(Box::new(child)),
                                 _tmpdir: Some(tmpdir),
+                                connect_proxy,
                             },
                         ),
                         (Err(e), _) | (_, Err(e)) => {
@@ -1946,6 +1974,8 @@ impl Warden {
                                     inner: RunningChildInner::Tokio(Box::new(child)),
                                     #[cfg(target_os = "macos")]
                                     _tmpdir: None,
+                                    #[cfg(target_os = "macos")]
+                                    connect_proxy: None,
                                 },
                             )
                         }

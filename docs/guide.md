@@ -2226,13 +2226,17 @@ acceptance signal — this route adds a proxy, it does not strengthen
 the boundary; **no fallback** — if the route cannot start it refuses
 rather than substituting the `sandbox-exec`-only path.
 
-`macos-proxy-run` does not change the ordinary `run` path — `plan`
-keeps reporting the macOS layers as Auditor-only there; the mechanism
-appears only in this command's own `--report` output
+The ordinary `run` uses the same proxy for a worker of a
+`policy version=4` server whose destinations are limited (see
+[policy authoring](policy-authoring.md)): `plan` and `--report` show it
+as `mechanism.selected: "macos-connect-proxy"`, and `--report` has the
+proxy's counters in `mechanism.connect_proxy`. Up to version 3, `run` is
+unchanged, and `plan` keeps reporting the macOS layers as Auditor-only.
+This command's own `--report` output shows the mechanism as follows
 (`capability.mechanism: "sbpl-loopback-connect-proxy"`, egress layer
 `os: "connect-proxy"` / `"connect-proxy + sbpl loopback pin"`,
-`proxy_stats` counters). Rollback is the native `run` command — host
-entries stay RPC-layer-only there, exactly as before.
+`proxy_stats` counters). Rollback is `run` with a policy up to version 3
+— host entries stay RPC-layer-only there, exactly as before.
 
 ### 4.14 `capability-matrix` — Machine-Readable Feature Matrix
 
@@ -2704,7 +2708,7 @@ Programs that the named command starts in turn must be named as well. `/usr/bin/
 
 **Launch reporting.** The per-launch enforcement report records only what is observable on macOS: SBPL profile generation and private `TMPDIR` creation (build phase, `verified`), the `sandbox-exec` spawn result, and a bounded initial-exit check (~150 ms) on the spawned process — a profile `sandbox-exec` rejects, or a workload that cannot exec, exits within milliseconds, but a workload that simply finishes quickly exits the same way, so an exit inside the window is recorded on `os.sandbox` as the child's termination state while the control stays `unknown` (the exit alone is not evidence the sandbox failed to apply). The per-domain controls (`os.fs`, `os.net.outbound`, `os.net.inbound`, `os.process`) stay `unknown` after a successful spawn: `sandbox-exec` exposes no query for kernel acceptance of individual rules, and a process that survives the window is not proof of it. A missing `sandbox-exec` binary fails the spawn itself (`os.sandbox` → `failed`).
 
-**Opt-in destination control.** The opt-in [`macos-proxy-run`](#413-macos-proxy-run--loopback-connect-proxy-destination-control) route (PR-11 PoC) closes the per-destination gap the table above shows: outbound TCP is pinned to a loopback CONNECT proxy that evaluates the policy's name/IP rules per CONNECT — hostname `allow`/`deny` rules and `cidr=`/`host=` IP rules are OS-enforced there (TCP only; UDP and in-sandbox DNS resolution stay denied). The native `run` path and its limitations above are unchanged — the proxy route must be selected explicitly and never substitutes silently.
+**Opt-in destination control.** The opt-in [`macos-proxy-run`](#413-macos-proxy-run--loopback-connect-proxy-destination-control) route (PR-11 PoC) closes the per-destination gap the table above shows: outbound TCP is pinned to a loopback CONNECT proxy that evaluates the policy's name/IP rules per CONNECT — hostname `allow`/`deny` rules and `cidr=`/`host=` IP rules are OS-enforced there (TCP only; UDP and in-sandbox DNS resolution stay denied). The `run` path and its limitations above are unchanged for policies up to version 3. With `policy version=4`, `run` uses this proxy for each worker whose destinations are limited.
 
 ### Per-OS enforcement matrix
 

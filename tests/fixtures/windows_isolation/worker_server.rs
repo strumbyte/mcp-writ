@@ -24,7 +24,9 @@
 //!   bounding     whether this capability can still be gained (Linux)
 //!   bind, connect
 //!                an abstract UNIX socket (Linux)
-//!   dial         connect to this address and port, and read a byte from there
+//!   dial         connect to this address and port, and read a byte from there;
+//!                through the proxy if the process has been given one (macOS)
+//!   dial_past    the same, without the proxy
 //!   pid          the ID of this process
 //!   exit         end at once
 
@@ -97,7 +99,11 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
         ),
         "load" => load(&place.join("program.exe")),
         "kill" => reach(value.parse().expect("a process ID")),
-        "dial" => said(dial(value)),
+        "dial" => match proxy() {
+            Some(proxy) => tunnel(&proxy, value),
+            None => said(dial(value)),
+        },
+        "dial_past" => said(dial(value)),
         "pid" => std::process::id().to_string(),
         "exit" => std::process::exit(3),
         _ => "ok".into(),
@@ -112,6 +118,57 @@ fn dial(address: &str) -> std::io::Result<()> {
     let mut stream = std::net::TcpStream::connect_timeout(&address, limit)?;
     stream.set_read_timeout(Some(limit))?;
     stream.read_exact(&mut [0])
+}
+
+/// The name, password and address of the process's own proxy.
+fn proxy() -> Option<String> {
+    let url = std::env::var("HTTPS_PROXY").ok()?;
+    let rest = url.strip_prefix("http://")?;
+    rest.starts_with("mcpwrit:").then(|| rest.to_string())
+}
+
+/// `ok`, or the status with which the proxy refused.
+fn tunnel(proxy: &str, destination: &str) -> String {
+    use std::io::Read;
+    let (credential, address) = proxy.split_once('@').expect("a credential");
+    let limit = Some(std::time::Duration::from_secs(15));
+    let talk = || -> std::io::Result<Vec<u8>> {
+        let mut stream = std::net::TcpStream::connect(address)?;
+        stream.set_read_timeout(limit)?;
+        let credential = base64(credential.as_bytes());
+        write!(
+            stream,
+            "CONNECT {destination} HTTP/1.1\r\nProxy-Authorization: Basic {credential}\r\n\r\n"
+        )?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).map(|_| answer)
+    };
+    match talk() {
+        Ok(answer) if answer.ends_with(b"\r\n\r\n!") => "ok".into(),
+        Ok(answer) => {
+            let answer = String::from_utf8_lossy(&answer);
+            format!("status {}", answer.split(' ').nth(1).unwrap_or("none"))
+        }
+        Err(e) => said::<()>(Err(e)),
+    }
+}
+
+fn base64(data: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let bits = (0..3).fold(0, |bits, at| {
+            bits << 8 | u32::from(chunk.get(at).copied().unwrap_or(0))
+        });
+        for at in 0..4 {
+            out.push(if at > chunk.len() {
+                '='
+            } else {
+                DIGITS[(bits >> (18 - 6 * at) & 63) as usize] as char
+            });
+        }
+    }
+    out
 }
 
 #[cfg(windows)]

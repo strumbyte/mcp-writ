@@ -460,9 +460,35 @@ pub struct NamespacedSession {
     pub stats: Option<NamespacedProxyStats>,
 }
 
-/// The mechanism-selection record for a native Linux launch — what
-/// was requested, what was picked (or refused), and the evidence
-/// behind both. Attached to the enforcement plan as its `mechanism`
+/// What the CONNECT proxy of one macOS process counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectProxyStats {
+    pub accepted: u64,
+    /// Refused by the rules for host names, or for addresses.
+    pub denied: u64,
+    /// Loopback, link-local and multicast addresses, which no rule opens.
+    pub denied_protected: u64,
+    /// Not a `CONNECT` with the credential of this process.
+    pub rejected_requests: u64,
+    pub resolve_failed: u64,
+    pub dial_failed: u64,
+    /// Refused because of a limit of the proxy, or without a working audit log.
+    pub refused_by_limits: u64,
+    pub bytes_to_workload: u64,
+    pub bytes_from_workload: u64,
+}
+
+/// Serialized as the `connect_proxy` member of [`MechanismSelection`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectProxySession {
+    /// The proxy ended while the process was still running, which stops it.
+    pub proxy_lost: bool,
+    pub stats: ConnectProxyStats,
+}
+
+/// The mechanism-selection record for a native Linux launch, or for a
+/// macOS process behind the CONNECT proxy — what was requested, what was
+/// picked (or refused), and the evidence behind both. Attached to the enforcement plan as its `mechanism`
 /// member so `plan`, `--report`, and the JSONL enforcement digest all
 /// read the same facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,6 +520,8 @@ pub struct MechanismSelection {
     /// Session facts a namespaced launch recorded (`sandbox_applied`,
     /// proxy counters) — `Some` only on the namespaced route.
     pub namespaced: Option<NamespacedSession>,
+    /// Only with the CONNECT proxy of macOS, once the process has ended.
+    pub connect_proxy: Option<ConnectProxySession>,
 }
 
 /// The granularity of the boundary one launch gets — recorded so a

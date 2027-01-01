@@ -490,13 +490,19 @@ server "files" {
 |---|---|---|
 | Linux namespaced | ホスト名、IP アドレス、CIDR、ポート（TCP と UDP） | 拒否 |
 | Linux native | TCP のポートだけ（`allow host="*" port=443`） | 拒否 |
-| macOS | このマシンの TCP ポート（`allow host="localhost" port=8080`）。ほかの宛先には、まだ限れない | 全宛先を許し、`deny` がない場合だけ |
+| macOS | ホスト名、IP アドレス、CIDR、ポート（TCP だけ。下の説明を参照） | 全宛先を許し、`deny` がない場合だけ |
 | Windows AppContainer | 限れない。全部か、なしか | 全宛先を許し、`deny` がない場合だけ |
 | Windows PSEC | IPv4 アドレス（TCP の全ポート） | 拒否 |
 
 - 1つのワーカーでも規則どおりに起動できなければ、どのワーカーも起動せず、ワーカー名と直し方を示します。`plan` も同じ理由を示し、`worker_plan` の `mechanisms` には4方式それぞれの理由が出ます。
 - 宛先を限れない方式で1つのツールだけに通信を許すには、そのツールに `allow host="*"` と書きます。AppContainer では、同じツールに `inbound allow=#true` も要ります。宛先の制限はなくなりますが、ほかのワーカーは通信できないままです。
 - Linux と PSEC は `inbound allow=#true` を拒否します。OS で書き分けるには `when environment="…"` を使います。
+- macOS では、宛先を限ったワーカーごとに mcp-writ が専用のプロキシを動かし、宛先を判定して代わりに接続します。ワーカーが自分で外へ接続することは `sandbox-exec` が止めます。そのため次の制約があります。
+  - 環境変数 `HTTPS_PROXY` などのプロキシ設定に従うプログラムだけが接続できます。従わないプログラムは接続に失敗します。Node.js が従うのは 22.21 以降の 22 系と、24.5 以降です（`NODE_USE_ENV_PROXY=1` も自動で設定します）。
+  - 使えるのは TCP の `CONNECT` です。HTTPS は使えます。暗号化しない `http://` は、プログラムが `CONNECT` を使う場合だけ使えます。UDP は使えず、`proto="udp"` や `proto="any"` の `allow` は起動時に拒否します。
+  - ホスト名はプロキシが調べます。ワーカーの中では名前を調べられません。
+  - このマシン自身には、`allow host="localhost" port=8080` のようにポートを書いた場合だけ、プロキシを通さずに接続できます。
+  - `allow host="*"` に `deny` を加えたワーカーもプロキシを使うため、同じ制約を受けます。
 - ワーカーを `"shared"` や同じ `worker` 名でまとめると、まとめたツールのすべてが、許した宛先に接続できます。
 - PSEC で宛先を1つでも許したワーカーは、DNS の問い合わせを宛先によらず出せます。
 

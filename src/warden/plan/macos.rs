@@ -238,7 +238,7 @@ pub(crate) fn os_plan_grants(
     match sbpl_profile_for_spawn(
         policy,
         &planned_tmpdir(opts).to_string_lossy(),
-        EgressProfile::Native,
+        EgressProfile::planned(policy),
         &opts.exec_map_dirs,
         &opts.server_code,
         None,
@@ -250,6 +250,14 @@ pub(crate) fn os_plan_grants(
         }
     }
 }
+
+/// What a process behind the CONNECT proxy cannot do, whatever its policy
+/// allows.
+const CONNECT_PROXY_LIMITS: &str = "the allowed destinations are reached through a proxy of \
+     this process, named in HTTPS_PROXY and ALL_PROXY: a program that does not use these \
+     variables, UDP, and HTTP without CONNECT do not get out, and host names are not \
+     resolved inside the sandbox. Loopback, link-local and multicast addresses are refused, \
+     except for the ports of this machine that the policy names.";
 
 pub(crate) fn os_limitations(
     policy: &Policy,
@@ -265,13 +273,22 @@ pub(crate) fn os_limitations(
     );
     if policy.uses_isolation() {
         out.push(super::super::macos_sandbox::EXECUTE_NOT_SEPARATE.to_string());
+        if crate::policy::isolation::network::needs_proxy(policy) {
+            out.push(CONNECT_PROXY_LIMITS.to_string());
+        }
     }
 }
 
 /// Per-layer egress disposition under sandbox-exec — the strings live
-/// in the `macos-sbpl` row of [`crate::enforcement::capability`].
+/// in the `macos-sbpl` and `macos-connect-proxy` rows of [`crate::enforcement::capability`].
 pub(crate) fn os_egress_layer_status(
+    policy: &Policy,
     _mechanism: WindowsNativeMechanism,
 ) -> (EgressLayerStatus, EgressLayerStatus) {
-    crate::enforcement::capability::MACOS_SBPL.egress_status()
+    use crate::enforcement::capability::{MACOS_CONNECT_PROXY, MACOS_SBPL};
+    if policy.uses_isolation() && crate::policy::isolation::network::needs_proxy(policy) {
+        MACOS_CONNECT_PROXY.egress_status()
+    } else {
+        MACOS_SBPL.egress_status()
+    }
 }

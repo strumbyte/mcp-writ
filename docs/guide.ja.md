@@ -1066,7 +1066,7 @@ mcp-writ macos-proxy-run [--policy <path>] [--server <name>] \
 
 **固定の限界**（`--report.limitations` にも出力）: TCP のみ（UDP は全面拒否、UDP 対応の allow 規則は未強制として警告される — また `proto=udp` 専用の `localhost:port` 規則は `remote tcp` 規則を emit しない。SBPL は proto 修飾を表現できないため、emit は拡大を拒否する）。注入されたプロキシ環境変数を無視するアプリケーションは egress を一切持たない — fail-closed ではあるが実際の互換性限界。プロキシタスクはランチャー内の信頼コード — ランチャー侵害は機構を無効化する（supervisor を信頼しない境界が要る場合、Apple Container の VM/NAT 隔離が文書化された強い経路 — `container` バックエンドのホスト側ゲートは別設計であり、ここでは実装しない）。資格を得たホストプロセスはプロキシを利用し得る。カーネル SBPL 拒否は監査レコードを残さず、ポリシー評価前のプロトコル層拒否（不正ヘッド・非 CONNECT メソッド・資格なし）も `proxy_stats` カウンタのみ — `sandbox.network_denied` は宛先判定のみを記録する。発行 grant の TTL キャップ。名前解決は絶対問い合わせのため、ホストリゾルバの検索ドメイン経由でしか存在しない短い名前は解決に失敗する（ポリシーが判定したのは問い合わせ名であってその展開形ではない）。IP 宛先は埋め込みアドレスが実際にエンドポイントである翻訳 spelling（v4-mapped・NAT64 `64:ff9b::/96`・設定済みの信頼 NAT64 prefix）のみ埋め込み端点として判定される — 6to4・Teredo・未宣言の翻訳 prefix は綴られた v6 として判定・dial される。`sandbox-exec` は deprecated でカーネルの受理シグナルを持たない — 本経路はプロキシを追加するのであって境界を強化しない。**フォールバックなし** — 起動できなければ `sandbox-exec` 単体経路へ黙って代替せず拒否する。
 
-`macos-proxy-run` は通常の `run` 経路を変更しない — `plan` は引き続き macOS の層を Auditor 限定として報告し、この機構は本コマンド自身の `--report` 出力にのみ現れる（`capability.mechanism: "sbpl-loopback-connect-proxy"`、egress 層 `os: "connect-proxy"` / `"connect-proxy + sbpl loopback pin"`、`proxy_stats` カウンタ）。不具合時の戻し先はネイティブ `run` コマンド — host エントリは従来どおり RPC 層のみである。
+通常の `run` も、`policy version=4` で宛先を限ったワーカーには同じプロキシを使う（[ポリシーの書き方](policy-authoring.ja.md)）。`plan` と `--report` はこれを `mechanism.selected: "macos-connect-proxy"` と示し、`--report` の `mechanism.connect_proxy` にプロキシの計数を載せる。v3 までの `run` は変わらない — `plan` は引き続き macOS の層を Auditor 限定として報告する。本コマンド自身の `--report` はこの機構を次のように示す（`capability.mechanism: "sbpl-loopback-connect-proxy"`、egress 層 `os: "connect-proxy"` / `"connect-proxy + sbpl loopback pin"`、`proxy_stats` カウンタ）。不具合時の戻し先は v3 までのポリシーでの `run` — host エントリは従来どおり RPC 層のみである。
 
 ### 4.14 `capability-matrix` — 機械可読機能マトリクス
 
@@ -1322,7 +1322,7 @@ macOS では、サーバーが起動したプロセスまで必ず終了させ�
 
 **起動レポート。** 起動ごとの enforcement レポートは macOS で観測可能な事実のみを記録する: SBPL プロファイル生成と専用 `TMPDIR` の作成（build フェーズ、`verified`）、`sandbox-exec` の spawn 結果、spawn したプロセスへの有界な初期終了チェック（約 150 ms）。`sandbox-exec` が拒否するプロファイルや exec できない workload は数ミリ秒で終了するが、単にすぐ終わる workload も同じ形で終了するため、窓内の終了は子の終了状態として `os.sandbox` に記録しつつ、コントロールは `unknown` のままとする（終了だけではサンドボックス適用の失敗の証拠にならない）。ドメイン別コントロール（`os.fs`、`os.net.outbound`、`os.net.inbound`、`os.process`）は正常 spawn 後も `unknown` を維持する: `sandbox-exec` は個別規則のカーネル受理を照会する手段を持たず、窓を越えて生存したプロセスもその証明にはならない。`sandbox-exec` バイナリが存在しない場合は spawn 自体が失敗する（`os.sandbox` → `failed`）。
 
-**opt-in の宛先制御。** opt-in の [`macos-proxy-run`](#413-macos-proxy-run--loopback-connect-プロキシ宛先制御) 経路（PR-11 PoC）は上表が示す宛先単位のギャップを埋める: 外向き TCP が loopback CONNECT プロキシへ限定され、プロキシが CONNECT ごとにポリシーの名前/IP 規則を評価する — ホスト名の `allow`/`deny` 規則と `cidr=`/`host=` の IP 規則がそこでは OS 強制される（TCP のみ。UDP とサンドボックス内 DNS 解決は引き続き拒否）。ネイティブ `run` 経路と上記の限界は無変更 — プロキシ経路は明示選択でのみ有効で、黙って代替されることはない。
+**opt-in の宛先制御。** opt-in の [`macos-proxy-run`](#413-macos-proxy-run--loopback-connect-プロキシ宛先制御) 経路（PR-11 PoC）は上表が示す宛先単位のギャップを埋める: 外向き TCP が loopback CONNECT プロキシへ限定され、プロキシが CONNECT ごとにポリシーの名前/IP 規則を評価する — ホスト名の `allow`/`deny` 規則と `cidr=`/`host=` の IP 規則がそこでは OS 強制される（TCP のみ。UDP とサンドボックス内 DNS 解決は引き続き拒否）。v3 までのポリシーの `run` 経路と上記の限界は無変更である。`policy version=4` で宛先を限ったワーカーは、`run` でもこのプロキシを使う。
 
 ### OS 別の適用範囲
 

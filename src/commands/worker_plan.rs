@@ -304,7 +304,10 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                     Conditional,
                     "needs the namespaced mechanism: host names, addresses and ports",
                 ),
-                (Conditional, "only TCP ports of this machine"),
+                (
+                    Conditional,
+                    "TCP through a proxy: host names, addresses and ports",
+                ),
                 (Unsupported, "all destinations or none"),
                 (Conditional, "IPv4 addresses only"),
             ],
