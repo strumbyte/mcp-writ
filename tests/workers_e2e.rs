@@ -209,7 +209,6 @@ impl Setup {
     }
 
     /// What the server answers to one line, with nothing that limits it.
-    #[cfg(unix)]
     fn say_outside(&self, line: &str) -> String {
         let mut child = Command::new(&self.server)
             .arg(&self.root)
@@ -1071,7 +1070,6 @@ fn dial(address: impl std::fmt::Display) -> String {
 }
 
 /// A port at `ip` where every connection gets one byte.
-#[cfg(unix)]
 fn answering_port(ip: std::net::IpAddr) -> u16 {
     let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1085,7 +1083,6 @@ fn answering_port(ip: std::net::IpAddr) -> u16 {
 
 /// A socket at an address of this machine that is reached without a loopback
 /// device. No packet is sent for it.
-#[cfg(unix)]
 fn outer_socket() -> Option<std::net::UdpSocket> {
     use std::net::{Ipv4Addr, UdpSocket};
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
@@ -1654,6 +1651,151 @@ fn each_process_gets_only_the_destinations_of_its_tool() {
     }
 }
 
+/// A process without network permissions reaches only the proxy that was
+/// opened for it, and that connects to where its tool may go.
+#[cfg(windows)]
+#[test]
+fn each_process_gets_out_only_through_its_own_proxy() {
+    use std::net::{Ipv4Addr, SocketAddr};
+    let Some(probe) = outer_socket() else {
+        return common::skip_e2e_test("no route for an IPv4 address");
+    };
+    let ip = probe.local_addr().unwrap().ip();
+    let [first, second] = [(); 2].map(|()| answering_port(ip));
+    let here = answering_port(Ipv4Addr::LOCALHOST.into());
+    let setup = Setup::new(&format!(
+        r#"workers "split" control="a"
+    tool "a" {{}}
+    tool "b" {{ network {{ allow host="{ip}" port={first} argument=#false }} }}
+    tool "c" {{ network {{
+        allow host="{ip}" port={second} argument=#false
+        allow host="localhost" port={here} argument=#false
+    }} }}"#
+    ));
+    if setup.mechanisms_of(&["appcontainer"]).is_empty() {
+        return;
+    }
+    let to = |port: u16| SocketAddr::new(ip, port).to_string();
+    let elsewhere = SocketAddr::from(([198, 51, 100, 7], first));
+    let mut session = setup.start("appcontainer", &[]);
+    session.handshake().unwrap();
+    for (tool, address, expected) in [
+        ("b", to(first), "ok"),
+        ("b", to(second), "status 403"),
+        ("b", elsewhere.to_string(), "status 403"),
+        ("b", format!("localhost:{here}"), "status 403"),
+        ("b", format!("name.invalid:{first}"), "status 403"),
+        ("c", to(first), "status 403"),
+        ("c", to(second), "ok"),
+        ("c", format!("localhost:{here}"), "ok"),
+        ("c", format!("127.0.0.1:{here}"), "ok"),
+        ("c", format!("localhost:{first}"), "status 403"),
+    ] {
+        assert_eq!(
+            session.call(tool, &dial(&address)).1,
+            expected,
+            "{tool} {address}"
+        );
+    }
+
+    // Each process reaches its own proxy and no other listener here.
+    let proxies = ["b", "c"].map(|tool| session.call(tool, r#""op":"proxy""#).1);
+    assert_ne!(proxies[0], proxies[1]);
+    assert_eq!(session.call("a", r#""op":"proxy""#).1, "none");
+    let here = format!("127.0.0.1:{here}");
+    for address in [&to(first), &to(second), &here, &proxies[0], &proxies[1]] {
+        // An ordinary program does not reach the proxies either.
+        let outside = setup.say_outside(&format!("knock {address}"));
+        assert_eq!(
+            outside == "ok",
+            !proxies.contains(address),
+            "{address}: {outside}"
+        );
+        for (tool, own) in [("a", None), ("b", Some(0)), ("c", Some(1))] {
+            let reached = own.is_some_and(|own| &proxies[own] == address);
+            let knock = dial(address).replace("dial", "knock");
+            let (_, said) = session.call(tool, &knock);
+            assert_eq!(said == "ok", reached, "{tool} {address}: {said}");
+        }
+    }
+
+    // UDP gets out of a process without a sandbox only.
+    let inbox = std::net::UdpSocket::bind((ip, 0)).unwrap();
+    let limit = std::time::Duration::from_secs(3);
+    inbox.set_read_timeout(Some(limit)).unwrap();
+    let address = inbox.local_addr().unwrap();
+    assert_eq!(setup.say_outside(&format!("datagram {address}")), "ok");
+    inbox.recv(&mut [0]).unwrap();
+    for tool in ["a", "b", "c"] {
+        let sent = dial(address).replace("dial", "datagram");
+        let (_, said) = session.call(tool, &sent);
+        record(&format!("datagram from {tool}: {said}"));
+    }
+    assert!(inbox.recv(&mut [0]).is_err(), "a datagram got out");
+
+    let end = session.finish();
+    assert!(end.success, "{}", end.stderr);
+    assert_eq!(end.statuses(), ["a exited", "b exited", "c exited"]);
+    for (event, worker, port) in [
+        ("sandbox.network_allowed", "b", first),
+        ("sandbox.network_denied", "b", second),
+        ("sandbox.network_allowed", "c", second),
+        ("sandbox.network_denied", "c", first),
+    ] {
+        let parts = [
+            format!(r#""event_type":"{event}""#),
+            format!(r#""worker":"{worker}""#),
+            format!("dest={ip} port={port}"),
+        ];
+        let mut lines = end.audit.lines();
+        assert!(
+            lines.any(|line| parts.iter().all(|part| line.contains(part))),
+            "{event} {worker}: {}",
+            end.audit
+        );
+    }
+    let intact = r#""connect_proxy":{"proxy_lost":false,"#;
+    assert_eq!(end.report.matches(intact).count(), 2, "{}", end.report);
+    assert_eq!(setup.servers(), 0);
+    for name in ["a", "b", "c"] {
+        let left = setup.container_entries(name);
+        assert!(left.is_empty(), "{name}: {left:?}");
+    }
+}
+
+/// A question for a name server could carry data out, so none of them is
+/// answered inside, also not by the service of Windows that asks for others.
+#[cfg(windows)]
+#[test]
+fn no_process_gets_names_looked_up() {
+    let setup = Setup::new(
+        r#"workers "split" control="a"
+    tool "a" {}
+    tool "b" { network { allow host="192.0.2.1" argument=#false } }"#,
+    );
+    if setup.mechanisms_of(&["appcontainer"]).is_empty() {
+        return;
+    }
+    let questions = [("lookup", "example.com:80"), ("query", "example.com")];
+    for (op, name) in questions {
+        let said = setup.say_outside(&format!("{op} {name}"));
+        if said != "ok" {
+            return common::skip_e2e_test(&format!("no names are looked up here: {op}: {said}"));
+        }
+    }
+    let mut session = setup.start("appcontainer", &[]);
+    session.handshake().unwrap();
+    for tool in ["a", "b"] {
+        for (op, name) in questions {
+            let (_, said) = session.call(tool, &dial(name).replace("dial", op));
+            record(&format!("{op} in {tool}: {said}"));
+            assert_ne!(said, "ok", "{op} in {tool}");
+        }
+    }
+    let end = session.finish();
+    assert!(end.success, "{}", end.stderr);
+}
+
 /// What is allowed also carries data. The peers are outside this computer,
 /// whose own addresses a container cannot reach, and send something first.
 #[cfg(windows)]
@@ -1798,7 +1940,6 @@ fn tools_that_differ_only_in_accepting_connections() {
                 // Refused when the policy is loaded.
                 ("psec", _) => "cannot express unrestricted outbound egress",
                 ("native" | "namespaced", _) => "cannot be allowed to accept connections",
-                ("appcontainer", 3) => "worker 'c' may connect to any destination only if",
                 _ => "",
             };
             let case = format!("{mechanism}, {workers}");
@@ -1816,7 +1957,8 @@ fn tools_that_differ_only_in_accepting_connections() {
                 #[cfg(windows)]
                 for tool in ["a", "b", "c"] {
                     let (_, said) = session.call(tool, &dial("192.0.2.1:443"));
-                    assert_ne!(said, "PermissionError", "{case}: {tool}");
+                    let refused = count == 3 && tool == "a";
+                    assert_eq!(said == "PermissionError", refused, "{case}: {tool}: {said}");
                 }
                 let end = session.finish();
                 assert!(end.success, "{case}: {}", end.stderr);

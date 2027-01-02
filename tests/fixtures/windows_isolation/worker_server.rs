@@ -25,17 +25,22 @@
 //!   bind, connect
 //!                an abstract UNIX socket (Linux)
 //!   dial         connect to this address and port, and read a byte from there;
-//!                through the proxy if the process has been given one (macOS)
+//!                through the proxy if the process has been given one (macOS,
+//!                Windows)
 //!   dial_past    the same, without the proxy, and past a library that stands
 //!                in for the system's own function (macOS)
 //!   dial_plain   the same as a program does that knows no proxy
+//!   knock        only connect to this address and port, without the proxy
+//!                (Windows)
 //!   dial_by      do the second word in a program that is started in the way
 //!                that the first one names, and may be all that a shell does,
 //!                a part of it, a program that `env` finds as a part of it, or
 //!                a script (macOS)
-//!   proxy        the address and port of that proxy (macOS)
-//!   datagram     send a byte over UDP to this address and port (macOS), and
-//!                wait for an answer (Linux)
+//!   proxy        the address and port of that proxy (macOS, Windows)
+//!   datagram     send a byte over UDP to this address and port (macOS,
+//!                Windows), and wait for an answer (Linux)
+//!   lookup       look up this name, which has a port too (Linux, Windows)
+//!   query        the same by asking the name servers themselves (Windows)
 //!   pid          the ID of this process
 //!   exit         end at once
 
@@ -119,16 +124,20 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
         "dial_plain" => said(std::net::TcpStream::connect(value).and_then(hear)),
         #[cfg(target_os = "macos")]
         "dial_by" => dial_by(dir, value),
-        #[cfg(target_os = "macos")]
+        #[cfg(windows)]
+        "knock" => said(knock(value)),
+        #[cfg(any(target_os = "macos", windows))]
         "proxy" => match proxy() {
             Some(proxy) => proxy.split_once('@').expect("a credential").1.into(),
             None => "none".into(),
         },
         #[cfg(target_os = "macos")]
         "datagram" => datagram(value),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         "datagram" => said(datagram(value)),
-        #[cfg(target_os = "linux")]
+        #[cfg(windows)]
+        "query" => query(value),
+        #[cfg(any(target_os = "linux", windows))]
         "lookup" => said(std::net::ToSocketAddrs::to_socket_addrs(value)),
         "pid" => std::process::id().to_string(),
         "exit" => std::process::exit(3),
@@ -142,6 +151,45 @@ fn datagram(address: &str) -> std::io::Result<usize> {
     socket.set_read_timeout(Some(LIMIT))?;
     socket.send_to(b"x", address)?;
     socket.recv(&mut [0])
+}
+
+#[cfg(windows)]
+fn datagram(address: &str) -> std::io::Result<usize> {
+    std::net::UdpSocket::bind("0.0.0.0:0")?.send_to(b"x", address)
+}
+
+#[cfg(windows)]
+fn knock(address: &str) -> std::io::Result<std::net::TcpStream> {
+    let address = address.parse().expect("an address and a port");
+    std::net::TcpStream::connect_timeout(&address, LIMIT)
+}
+
+/// The address of a name, past what this computer remembers.
+#[cfg(windows)]
+fn query(name: &str) -> String {
+    #[link(name = "dnsapi")]
+    extern "system" {
+        fn DnsQuery_W(
+            name: *const u16,
+            kind: u16,
+            options: u32,
+            extra: *mut std::ffi::c_void,
+            found: *mut *mut std::ffi::c_void,
+            reserved: *mut *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    const ADDRESS: u16 = 1;
+    const BYPASS_CACHE: u32 = 8;
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let (extra, reserved) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let mut found = std::ptr::null_mut();
+    // SAFETY: the name ends with a zero, and `found` is writable. The answer
+    // stays allocated until this process ends.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    match unsafe { DnsQuery_W(name.as_ptr(), ADDRESS, BYPASS_CACHE, extra, &mut found, reserved) } {
+        0 => "ok".into(),
+        status => format!("status {status}"),
+    }
 }
 
 const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);

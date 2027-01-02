@@ -57,6 +57,7 @@ mod ambient;
 mod capabilities;
 mod journal;
 mod lifecycle;
+mod listener;
 mod tree;
 
 pub(in crate::warden) use access::scan_identity_for_path;
@@ -106,6 +107,10 @@ pub(in crate::warden) type RecordGap = std::sync::Arc<std::sync::OnceLock<String
 pub struct AppContainerSandbox {
     /// Whether the launched process must not start others.
     pub(in crate::warden) no_children: bool,
+    /// Whether the launched process gets out only through the CONNECT proxy,
+    /// and what it is told about that.
+    pub(in crate::warden) behind_proxy: bool,
+    pub(in crate::warden) proxy_env: super::env::EnvChanges,
     /// Approved canonical policy targets and their traverse-only parents.
     /// Held through the launch-time ACL writes.
     pub(in crate::warden) launch_pins: crate::policy::grant_binding::windows::LaunchPins,

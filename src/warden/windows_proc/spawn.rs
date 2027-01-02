@@ -636,7 +636,8 @@ pub(super) fn spawn_inner(
     // CREATE_UNICODE_ENVIRONMENT): a custom block is rejected at
     // CreateProcessW under a security environment, so the child runs on
     // the mechanism-managed environment.
-    let env_block = opts.map(encode_windows_env_block);
+    let changes = sandbox.as_deref().map(|profile| &profile.proxy_env);
+    let env_block = opts.map(|opts| encode_windows_env_block(opts, changes.unwrap_or(&Vec::new())));
     let env_ptr = env_block
         .as_ref()
         .map(|block| block.as_ptr() as *const c_void);
@@ -717,7 +718,9 @@ pub(super) fn spawn_inner(
     // Check existing permissions using the launch token before user code
     // (including DLL initialization) can execute on the suspended thread.
     if let Some(profile) = sandbox.as_deref_mut()
-        && let Err(source) = profile.check_existing_access(pi.hProcess)
+        && let Err(source) = profile
+            .check_existing_access(pi.hProcess)
+            .and_then(|()| profile.check_behind_proxy(pi.hProcess))
     {
         // SAFETY: CreateProcess succeeded and the primary thread is suspended.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage

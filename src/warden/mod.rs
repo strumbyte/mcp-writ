@@ -385,10 +385,10 @@ mod env;
 pub(crate) mod guest_pid_namespace;
 // OS-agnostic verdict core shared by the user-space egress proxies —
 // compiled only where a consumer exists (Linux unotify/namespaced,
-// CONNECT proxy of macOS) and for the tests of that proxy.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+// CONNECT proxy of macOS and Windows) and for the tests of that proxy.
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 mod flow_gate;
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 pub(crate) mod ip_eval;
 #[cfg(target_os = "linux")]
 mod landlock_impl;
@@ -424,8 +424,8 @@ pub(crate) mod select;
 pub mod ebpf;
 
 /// The loopback CONNECT proxy of a process whose destinations are limited.
-/// Only macOS uses it so far; its tests run on every system.
-#[cfg(any(target_os = "macos", test))]
+/// macOS and Windows use it; its tests run on every system.
+#[cfg(any(target_os = "macos", windows, test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 pub(crate) mod connect_proxy;
 
@@ -442,9 +442,9 @@ pub(crate) mod macos_proxy;
 /// and `ip_eval` stay private modules; the types are the
 /// `pub(crate)` surface (Linux consumers reach them through
 /// `unotify`/`namespaced`'s own re-exports and in-warden paths).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) use flow_gate::FlowGate;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) use ip_eval::IpLayerEvaluator;
 
 /// `plan --image` records the egress correspondence table from the host
@@ -526,7 +526,6 @@ pub use child::{
 pub use plan::{SpawnAttempt, WardenReport};
 
 pub(crate) use child::DescendantCleanupState;
-#[cfg(unix)]
 pub(crate) use child::EGRESS_PROXY_LOST;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use child::NamespacedRuntime;
@@ -765,19 +764,28 @@ impl Warden {
         })
     }
 
-    /// On macOS only a process behind the CONNECT proxy has more to say
+    /// Outside Linux only a process behind the CONNECT proxy has more to say
     /// than which system it runs on.
     #[cfg(not(target_os = "linux"))]
     fn mechanism_record(&self) -> Option<crate::execution::MechanismSelection> {
+        use crate::enforcement::capability::{MACOS_CONNECT_PROXY, WINDOWS_CONNECT_PROXY};
+        let (mechanism, reason) = match cfg!(windows) {
+            true => (
+                WINDOWS_CONNECT_PROXY,
+                "an AppContainer limits no destinations; it can reach only a proxy, which judges \
+                 them",
+            ),
+            false => (
+                MACOS_CONNECT_PROXY,
+                "sandbox-exec limits destinations only to ports of this machine; a proxy judges \
+                 the rest",
+            ),
+        };
         self.uses_connect_proxy()
             .then(|| crate::execution::MechanismSelection {
                 requested: "auto",
-                selected: Some(crate::enforcement::capability::MACOS_CONNECT_PROXY.id),
-                reason: Some(
-                    "sandbox-exec limits destinations only to ports of this machine; a proxy \
-                     judges the rest"
-                        .to_string(),
-                ),
+                selected: Some(mechanism.id),
+                reason: Some(reason.to_string()),
                 missing: Vec::new(),
                 violations: Vec::new(),
                 dns_upstream: None,
@@ -788,12 +796,14 @@ impl Warden {
             })
     }
 
-    /// Whether the process needs the loopback CONNECT proxy of macOS.
+    /// Whether the process needs the loopback CONNECT proxy. PSEC limits
+    /// destinations by itself.
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn uses_connect_proxy(&self) -> bool {
-        cfg!(target_os = "macos")
-            && self.policy.uses_isolation()
-            && crate::policy::isolation::network::needs_proxy(&self.policy)
+        let os = crate::execution::TargetOs::host();
+        let appcontainer = self.windows_mechanism == WindowsNativeMechanism::AppContainer;
+        (cfg!(target_os = "macos") || cfg!(windows) && appcontainer)
+            && crate::policy::isolation::network::proxied(&self.policy, os)
     }
 
     /// On non-Windows hosts a non-default `windows_mechanism` cannot

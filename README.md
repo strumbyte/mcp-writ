@@ -513,7 +513,8 @@ container), never a silent substitute.
   seccomp allowlist and `no_new_privs`; allowed tools' `filesystem` rules
   merge into one process-wide ruleset.
 - **Windows:** AppContainer, Job Object, and DACL grants; OS network control
-  is deny-all or unrestricted — no per-destination OS filtering. An opt-in
+  is deny-all or unrestricted; with `policy version=4`, a proxy per worker
+  limits destinations (TCP only). An opt-in
   `--windows-mechanism psec` (conditional, x86-64 only) replaces the
   AppContainer layer with a PSEC security environment that does enforce
   per-destination IPv4 egress — see the

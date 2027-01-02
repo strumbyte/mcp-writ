@@ -277,7 +277,7 @@ pub(crate) fn os_limitations(
     );
     if policy.uses_isolation() {
         out.push(super::super::macos_sandbox::EXECUTE_NOT_SEPARATE.to_string());
-        if crate::policy::isolation::network::needs_proxy(policy) {
+        if crate::policy::isolation::network::proxied(policy, crate::execution::TargetOs::MacOs) {
             out.push(CONNECT_PROXY_LIMITS.to_string());
         }
     }
@@ -290,7 +290,7 @@ pub(crate) fn os_egress_layer_status(
     _mechanism: WindowsNativeMechanism,
 ) -> (EgressLayerStatus, EgressLayerStatus) {
     use crate::enforcement::capability::{MACOS_CONNECT_PROXY, MACOS_SBPL};
-    if policy.uses_isolation() && crate::policy::isolation::network::needs_proxy(policy) {
+    if crate::policy::isolation::network::proxied(policy, crate::execution::TargetOs::MacOs) {
         MACOS_CONNECT_PROXY.egress_status()
     } else {
         MACOS_SBPL.egress_status()

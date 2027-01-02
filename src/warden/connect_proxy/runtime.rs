@@ -1,6 +1,8 @@
 //! The proxy of one process that `run` starts: it is made before the
 //! process, and judges only by the rules of that process.
 
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,7 +16,9 @@ use super::{
 use crate::dnsgate::DynamicAllowList;
 use crate::error::{SandboxStage, WardenError};
 use crate::execution::{ConnectProxySession, ConnectProxyStats};
-use crate::policy::Policy;
+use crate::policy::isolation::network::is_local_port;
+use crate::policy::{EgressDest, OutboundPolicy, Policy};
+use crate::warden::env::EnvChanges;
 use crate::warden::{EgressLaunchCtx, FlowGate, IpLayerEvaluator};
 
 /// Ends with its owner.
@@ -31,27 +35,100 @@ pub(crate) struct ConnectProxyRuntime {
     pub(crate) library: Option<crate::warden::macos_proxy::library::Library>,
 }
 
-/// Starts the proxy for a process that gets the rules of `policy`. Needs a
-/// Tokio runtime.
+/// Which connections of the process the proxy has to make.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Way {
+    /// All but those to this machine: the sandbox opens the ports there that
+    /// the policy names, and the process connects to them by itself.
+    Outward,
+    /// All. The process can reach only the proxy, and itself.
+    Everywhere,
+}
+
+/// A listener for a process whose sandbox is told the port.
+pub(crate) fn listen_here() -> Result<TcpListener, WardenError> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(|e| failed("cannot listen on 127.0.0.1", &e.to_string()))
+}
+
+fn failed(what: &str, e: &str) -> WardenError {
+    WardenError::sandbox_setup(SandboxStage::Prepare, format!("CONNECT proxy: {what}: {e}"))
+}
+
+/// The rules for a process that reaches this machine only through the proxy,
+/// with `localhost` replaced by the two addresses it stands for, and what of
+/// this machine they open.
+fn with_this_machine(outbound: &OutboundPolicy) -> (OutboundPolicy, Vec<SocketAddr>) {
+    let mut rules = Vec::new();
+    for rule in outbound.egress_rules() {
+        let named = matches!(&rule.dest, EgressDest::Host(host) if host == "localhost");
+        if rule.allow && named && is_local_port(&rule) {
+            for address in ["127.0.0.1", "::1"] {
+                let mut rule = rule.clone();
+                rule.dest = EgressDest::Host(address.to_string());
+                rules.push(rule);
+            }
+        } else {
+            rules.push(rule);
+        }
+    }
+    let local = rules
+        .iter()
+        .filter(|rule| rule.allow && is_local_port(rule));
+    let opened = local
+        .filter_map(|rule| match &rule.dest {
+            EgressDest::Host(host) => {
+                Some(SocketAddr::new(host.parse::<IpAddr>().ok()?, rule.port?))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut outbound = OutboundPolicy {
+        egress_rules: rules,
+        ..outbound.clone()
+    };
+    // Otherwise it would hold only for a connection that says the name.
+    if outbound.denied_hosts.iter().any(|host| host == "localhost") {
+        let addresses = ["127.0.0.1", "::1"].map(String::from);
+        outbound.denied_hosts.extend(addresses);
+    }
+    (outbound, opened)
+}
+
+/// Starts the proxy for a process that gets the rules of `policy` and finds
+/// it at `listeners`, which have the same port. Needs a Tokio runtime.
 pub(crate) fn start(
     policy: &Policy,
     ctx: EgressLaunchCtx,
+    listeners: Vec<TcpListener>,
+    way: Way,
 ) -> Result<(ProxyEndpoint, ConnectProxyRuntime), WardenError> {
-    let failed = |what: &str, e: String| {
-        WardenError::sandbox_setup(SandboxStage::Prepare, format!("CONNECT proxy: {what}: {e}"))
-    };
     let outbound = &policy.network.outbound;
-    let evaluator =
-        IpLayerEvaluator::new_connect_proxy(outbound).map_err(|e| failed("network rules", e))?;
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .and_then(|listener| {
-            listener.set_nonblocking(true)?;
-            tokio::net::TcpListener::from_std(listener)
-        })
-        .map_err(|e| failed("cannot listen on 127.0.0.1", e.to_string()))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| failed("its address is unknown", e.to_string()))?;
+    let (outbound, this_machine) = match way {
+        Way::Outward => (outbound.clone(), Vec::new()),
+        Way::Everywhere => with_this_machine(outbound),
+    };
+    let mut evaluator =
+        IpLayerEvaluator::new_connect_proxy(&outbound).map_err(|e| failed("network rules", &e))?;
+    // Without a proxy, such a process could reach private addresses.
+    if way == Way::Everywhere && crate::policy::isolation::network::opens_everything(policy) {
+        evaluator = evaluator.with_private_addresses();
+    }
+    let usable = |listener: TcpListener| -> io::Result<_> {
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        Ok((addr, tokio::net::TcpListener::from_std(listener)?))
+    };
+    let listeners = listeners.into_iter().map(usable);
+    let listeners: Vec<_> = listeners
+        .collect::<io::Result<_>>()
+        .map_err(|e| failed("its listener cannot be used", &e.to_string()))?;
+    // Every program can use IPv4.
+    let addr = listeners.iter().map(|(addr, _)| *addr);
+    let addr = { addr }
+        .find(SocketAddr::is_ipv4)
+        .ok_or_else(|| failed("it has no IPv4 address", "no listener"))?;
+    let listeners = listeners.into_iter().map(|(_, listener)| listener);
     let endpoint = ProxyEndpoint {
         addr,
         token: new_proxy_token(), // nosemgrep: codacy.yaml.security.hard-coded-tokens
@@ -68,11 +145,12 @@ pub(crate) fn start(
     );
     let stats = Arc::new(ProxyStats::default());
     let proxy = Arc::new(ConnectProxy::new(ConnectProxyConfig {
-        listener,
+        listeners: listeners.collect(),
         expected_auth: expected_auth(&endpoint.token),
         gate,
         grants,
-        outbound: Arc::new(outbound.clone()),
+        outbound: Arc::new(outbound),
+        this_machine,
         stats: stats.clone(),
     }));
     let (running, ended) = watch::channel(());
@@ -174,33 +252,56 @@ impl Drop for ConnectProxyRuntime {
     }
 }
 
-/// Tells the process where its proxy is, and to use it for everything.
-pub(crate) fn apply_proxy_env(cmd: &mut tokio::process::Command, endpoint: &ProxyEndpoint) {
+const NO_PROXY_VARS: [&str; 2] = ["no_proxy", "NO_PROXY"];
+
+/// What tells a process where its proxy is, and to use it for everything.
+fn proxy_env(endpoint: &ProxyEndpoint) -> EnvChanges {
     let url = format!("http://{PROXY_USER}:{}@{}", endpoint.token, endpoint.addr);
-    for key in PROXY_ENV_VARS {
-        cmd.env(key, &url);
-    }
-    cmd.env_remove("no_proxy").env_remove("NO_PROXY");
+    let proxy = PROXY_ENV_VARS.iter().map(|key| (*key, Some(url.clone())));
+    proxy.chain(NO_PROXY_VARS.map(|key| (key, None))).collect()
 }
 
 /// The same for the process of a worker, also if it runs on Node.js. With
-/// `direct_loopback` it is told to connect to this machine by itself, which the
-/// proxy never does; the sandbox opens only the ports that the policy names.
+/// `direct_loopback` it is told to connect to this machine by itself. On macOS
+/// the sandbox opens the ports there that the policy names, and the proxy
+/// never goes there. On Windows a process reaches only itself that way, so it
+/// is left out where the policy names a port.
+pub(crate) fn worker_proxy_env(endpoint: &ProxyEndpoint, direct_loopback: bool) -> EnvChanges {
+    let mut env = proxy_env(endpoint);
+    if direct_loopback {
+        for (_, value) in env
+            .iter_mut()
+            .filter(|(key, _)| NO_PROXY_VARS.contains(key))
+        {
+            *value = Some("localhost,127.0.0.1,::1".to_string());
+        }
+    }
+    // Without it Node.js does not read the variables. `macos-proxy-run` leaves
+    // it out: with no exception for this machine, Node.js would no longer
+    // reach the local ports that it may use there.
+    env.push(("NODE_USE_ENV_PROXY", Some("1".to_string())));
+    env
+}
+
+fn apply(cmd: &mut tokio::process::Command, env: EnvChanges) {
+    for (key, value) in env {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+}
+
+pub(crate) fn apply_proxy_env(cmd: &mut tokio::process::Command, endpoint: &ProxyEndpoint) {
+    apply(cmd, proxy_env(endpoint));
+}
+
 pub(crate) fn apply_worker_proxy_env(
     cmd: &mut tokio::process::Command,
     endpoint: &ProxyEndpoint,
     direct_loopback: bool,
 ) {
-    apply_proxy_env(cmd, endpoint);
-    // Without it Node.js does not read the variables. `macos-proxy-run` leaves
-    // it out: with no exception for this machine, Node.js would no longer
-    // reach the local ports that it may use there.
-    cmd.env("NODE_USE_ENV_PROXY", "1");
-    if direct_loopback {
-        for key in ["no_proxy", "NO_PROXY"] {
-            cmd.env(key, "localhost,127.0.0.1,::1");
-        }
-    }
+    apply(cmd, worker_proxy_env(endpoint, direct_loopback));
 }
 
 #[cfg(test)]
@@ -211,6 +312,13 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    fn start_outward(
+        policy: &Policy,
+        ctx: EgressLaunchCtx,
+    ) -> Result<(ProxyEndpoint, ConnectProxyRuntime), WardenError> {
+        start(policy, ctx, vec![listen_here()?], Way::Outward)
+    }
 
     fn only_to(ip: IpAddr, port: u16) -> Policy {
         let mut policy = Policy::default();
@@ -284,8 +392,10 @@ mod tests {
         let dir = crate::testutil::real_tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
         let audit = AuditLogger::to_file(&path).unwrap();
-        let (first, mut b) = start(&only_to(ip, dests[0].port()), ctx(&audit, "b")).unwrap();
-        let (second, mut c) = start(&only_to(ip, dests[1].port()), ctx(&audit, "c")).unwrap();
+        let (first, mut b) =
+            start_outward(&only_to(ip, dests[0].port()), ctx(&audit, "b")).unwrap();
+        let (second, mut c) =
+            start_outward(&only_to(ip, dests[1].port()), ctx(&audit, "c")).unwrap();
 
         assert_eq!(connect(&first, &first.token, dests[0]).await, "200!");
         assert_eq!(connect(&first, &first.token, dests[1]).await, "403");
@@ -328,6 +438,131 @@ mod tests {
         }
     }
 
+    async fn answering(ip: IpAddr) -> SocketAddr {
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(b"!").await;
+            }
+        });
+        address
+    }
+
+    async fn connect_to(to: &ProxyEndpoint, dest: &str) -> String {
+        let head = format!(
+            "CONNECT {dest} HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n",
+            expected_auth(&to.token)
+        );
+        answer(to.addr, &head).await
+    }
+
+    /// A process that reaches nothing of this machine by itself gets there
+    /// through the proxy, and only to the ports that a rule names. The proxy
+    /// of another process never goes there.
+    #[tokio::test]
+    async fn a_named_port_of_this_machine_is_reached_where_only_the_proxy_can() {
+        let loopback = Ipv4Addr::LOCALHOST.into();
+        let [open, closed] = [answering(loopback).await, answering(loopback).await];
+        let audit = AuditLogger::to_tracing();
+        let port = open.port();
+        for (named, denied, way, reached) in [
+            ("localhost", None, Way::Everywhere, true),
+            ("127.0.0.1", None, Way::Everywhere, true),
+            ("localhost", None, Way::Outward, false),
+            ("127.0.0.1", None, Way::Outward, false),
+            ("localhost", Some("127.0.0.1"), Way::Everywhere, false),
+            ("localhost", Some("localhost"), Way::Everywhere, false),
+        ] {
+            let mut policy = only_to(loopback, port);
+            let outbound = &mut policy.network.outbound;
+            outbound.egress_rules[0].dest = EgressDest::Host(named.into());
+            if let Some(denied) = denied {
+                outbound.egress_rules.push(EgressRule {
+                    allow: false,
+                    dest: EgressDest::Host(denied.into()),
+                    proto: EgressProto::Any,
+                    port: None,
+                });
+                outbound.denied_hosts.push(denied.into());
+            }
+            let listeners = vec![listen_here().unwrap()];
+            let (proxy, _runtime) = start(&policy, ctx(&audit, "b"), listeners, way).unwrap();
+            let case = format!("{named}, but {denied:?}");
+            let by_name = |port: u16| format!("localhost:{port}");
+            for (dest, reached) in [
+                (open.to_string(), reached),
+                (by_name(port), reached),
+                (closed.to_string(), false),
+                (by_name(closed.port()), false),
+            ] {
+                let said = connect_to(&proxy, &dest).await;
+                assert_eq!(said == "200!", reached, "{case}: {dest}: {said}");
+            }
+        }
+    }
+
+    /// Where nothing but the proxy is between a process and a `*` without
+    /// exceptions, that opens private addresses too, but not this machine.
+    #[tokio::test]
+    async fn everything_includes_private_addresses_where_only_the_proxy_can_go() {
+        let private = |ip: &IpAddr| matches!(ip, IpAddr::V4(ip) if ip.is_private());
+        let Some(ip) = own_address().filter(private) else {
+            return;
+        };
+        let here = answering(Ipv4Addr::LOCALHOST.into()).await;
+        let there = answering(ip).await;
+        let audit = AuditLogger::to_tracing();
+        let all = Policy {
+            version: 4,
+            ..Policy::default()
+        };
+        let mut all_but_one = all.clone();
+        let outbound = &mut all_but_one.network.outbound;
+        outbound.denied_hosts.push("192.0.2.1".into());
+        outbound.egress_rules.push(EgressRule {
+            allow: false,
+            dest: EgressDest::Host("192.0.2.1".into()),
+            proto: EgressProto::Any,
+            port: None,
+        });
+        for (policy, way, expected) in [
+            (&all, Way::Everywhere, "200!"),
+            (&all, Way::Outward, "403"),
+            (&all_but_one, Way::Everywhere, "403"),
+        ] {
+            assert!(!policy.network.outbound.deny_all_others);
+            let listeners = vec![listen_here().unwrap()];
+            let (proxy, _runtime) = start(policy, ctx(&audit, "b"), listeners, way).unwrap();
+            assert_eq!(connect_to(&proxy, &there.to_string()).await, expected);
+            assert_eq!(connect_to(&proxy, &here.to_string()).await, "403");
+        }
+    }
+
+    /// All listeners lead to one proxy, which stops with all of them.
+    #[tokio::test]
+    async fn several_listeners_share_one_proxy() {
+        let audit = AuditLogger::to_tracing();
+        let listeners = vec![listen_here().unwrap(), listen_here().unwrap()];
+        let addresses = [0, 1].map(|at: usize| listeners[at].local_addr().unwrap());
+        let loopback = Ipv4Addr::LOCALHOST.into();
+        let open = answering(loopback).await;
+        let policy = only_to(loopback, open.port());
+        let (proxy, mut runtime) =
+            start(&policy, ctx(&audit, "b"), listeners, Way::Everywhere).unwrap();
+        assert_eq!(proxy.addr, addresses[0]);
+        for addr in addresses {
+            let token = proxy.token.clone();
+            let through = ProxyEndpoint { addr, token };
+            assert_eq!(connect_to(&through, &open.to_string()).await, "200!");
+        }
+        assert_eq!(runtime.session().stats.accepted, 2);
+        runtime.stop().await;
+        for addr in addresses {
+            assert!(TcpStream::connect(addr).await.is_err());
+        }
+    }
+
     /// A plain `http://` request is judged like a `CONNECT`, and reaches the
     /// destination without the credential of the proxy.
     #[tokio::test]
@@ -356,7 +591,8 @@ mod tests {
             });
         }
         let audit = AuditLogger::to_tracing();
-        let (proxy, runtime) = start(&only_to(ip, dests[0].port()), ctx(&audit, "b")).unwrap();
+        let (proxy, runtime) =
+            start_outward(&only_to(ip, dests[0].port()), ctx(&audit, "b")).unwrap();
         let ask = |target: String, token: String| async move {
             let head = format!(
                 "POST {target} HTTP/1.1\r\nHost: elsewhere.test\r\nContent-Length: 4\r\n\
@@ -399,7 +635,7 @@ mod tests {
         let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let dest = listener.local_addr().unwrap();
         let audit = AuditLogger::to_tracing();
-        let (proxy, _runtime) = start(&only_to(ip, dest.port()), ctx(&audit, "b")).unwrap();
+        let (proxy, _runtime) = start_outward(&only_to(ip, dest.port()), ctx(&audit, "b")).unwrap();
         let auth = format!("Proxy-Authorization: {}", expected_auth(&proxy.token));
         let next = format!("GET http://a.test/ HTTP/1.1\r\n{auth}\r\n\r\n");
         for (framing, body) in [
@@ -453,7 +689,8 @@ mod tests {
             let _ = stream.read(&mut got).await;
         });
         let audit = AuditLogger::to_tracing();
-        let (proxy, mut runtime) = start(&only_to(ip, dest.port()), ctx(&audit, "b")).unwrap();
+        let (proxy, mut runtime) =
+            start_outward(&only_to(ip, dest.port()), ctx(&audit, "b")).unwrap();
         let mut stream = TcpStream::connect(proxy.addr).await.unwrap();
         // The first bytes come along with the request.
         let head = format!(
@@ -488,7 +725,8 @@ mod tests {
         });
         let audit = AuditLogger::to_tracing();
         for _ in 0..20 {
-            let (proxy, mut runtime) = start(&only_to(ip, dest.port()), ctx(&audit, "b")).unwrap();
+            let (proxy, mut runtime) =
+                start_outward(&only_to(ip, dest.port()), ctx(&audit, "b")).unwrap();
             let head = format!(
                 "CONNECT {dest} HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n",
                 expected_auth(&proxy.token)
@@ -543,7 +781,7 @@ mod tests {
             proto: EgressProto::Tcp,
             port: Some(443),
         });
-        let (proxy, runtime) = start(&policy, ctx(&audit, "b")).unwrap();
+        let (proxy, runtime) = start_outward(&policy, ctx(&audit, "b")).unwrap();
         // With a time limit, Python does not let `connect` wait.
         let script = r#"
 import socket, sys
@@ -621,13 +859,13 @@ for host, service, flags in [
     async fn only_an_end_by_itself_counts_as_lost() {
         let audit = AuditLogger::to_tracing();
         let policy = only_to(Ipv4Addr::new(192, 0, 2, 1).into(), 443);
-        let (_, runtime) = start(&policy, ctx(&audit, "b")).unwrap();
+        let (_, runtime) = start_outward(&policy, ctx(&audit, "b")).unwrap();
         assert!(!runtime.has_ended());
         runtime.fail();
         runtime.ended().await;
         assert!(runtime.has_ended());
 
-        let (_, mut runtime) = start(&policy, ctx(&audit, "b")).unwrap();
+        let (_, mut runtime) = start_outward(&policy, ctx(&audit, "b")).unwrap();
         runtime.stop().await;
         assert!(!runtime.has_ended());
         let waited = std::time::Duration::from_millis(20);

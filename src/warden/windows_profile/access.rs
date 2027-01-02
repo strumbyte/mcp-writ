@@ -573,6 +573,8 @@ impl AppContainerSandbox {
         AppContainerSandbox {
             launch_pins: Default::default(),
             no_children: false,
+            behind_proxy: false,
+            proxy_env: Vec::new(),
             profile_name,
             profile_deleted: grant_sid.is_some(),
             container_sid,

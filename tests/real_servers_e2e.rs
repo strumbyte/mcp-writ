@@ -2875,7 +2875,7 @@ async fn fetch_stages() {
 /// The servers with `policy version=4` and `workers "split"`: reading and
 /// writing tools in a process each. One tool that writes is only allowed to
 /// read, which nothing but the system can notice.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// On Windows only the one that connects is tried so far.
 mod split {
     use super::*;
 
@@ -2909,6 +2909,7 @@ mod split {
         )
     }
 
+    #[cfg(not(windows))]
     struct Call<'a> {
         tool: &'a str,
         args: String,
@@ -2916,6 +2917,7 @@ mod split {
         says: Option<&'a str>,
     }
 
+    #[cfg(not(windows))]
     async fn run(
         spec: &ServerSpec,
         policy: &Path,
@@ -2954,6 +2956,7 @@ mod split {
         }
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn filesystem() {
         let _stage_lock = STAGE_LOCK.lock().await;
@@ -3030,8 +3033,8 @@ mod split {
     }
 
     /// The server follows a redirect without asking anyone, so only what limits
-    /// its process can notice where it leads: on macOS the proxy, and on Linux
-    /// the system, which knows ports but no hosts.
+    /// its process can notice where it leads: the proxy, and on Linux the
+    /// system, which knows ports but no hosts.
     #[tokio::test]
     async fn fetch() {
         let _stage_lock = STAGE_LOCK.lock().await;
@@ -3044,7 +3047,8 @@ mod split {
             return;
         };
         let [open, closed] = [(); 2].map(|()| LocalHttp::start(&ip).port);
-        let host = if cfg!(target_os = "macos") { &ip } else { "*" };
+        let proxied = !cfg!(target_os = "linux");
+        let host = if proxied { &ip } else { "*" };
         let tools = [(
             "fetch",
             format!(r#"network {{ allow host="{host}" port={open}; }}"#),
@@ -3059,18 +3063,14 @@ mod split {
         );
         let led_away = url(&format!("to/{closed}"));
         let answer = session.call("fetch", &led_away).await.expect("an answer");
-        let reason = if cfg!(target_os = "macos") {
-            "403"
-        } else {
-            "Failed to fetch"
-        };
+        let reason = if proxied { "403" } else { "Failed to fetch" };
         assert!(
             is_error_result(&answer) && answer.contains(reason),
             "{answer}"
         );
         let audit = session.finish_audit(&audit).await;
         assert!(audit_denied_line(&audit).is_none(), "{audit}");
-        if cfg!(target_os = "linux") {
+        if !proxied {
             return;
         }
         for (event, port) in [
@@ -3090,6 +3090,7 @@ mod split {
         }
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn memory() {
         let _stage_lock = STAGE_LOCK.lock().await;
@@ -3150,6 +3151,7 @@ mod split {
     }
 
     /// Its tools need nothing, so one process is enough.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn time() {
         let _stage_lock = STAGE_LOCK.lock().await;
@@ -3170,6 +3172,7 @@ mod split {
         assert!(!audit.contains("worker.started"), "{audit}");
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn git() {
         let _stage_lock = STAGE_LOCK.lock().await;

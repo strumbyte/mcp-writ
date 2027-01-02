@@ -10,7 +10,8 @@ use crate::enforcement::{
     GrantOrigin, GrantSubject, ObservationBasis, PlannedControl, ProcessGrant,
 };
 use crate::error::WardenError;
-use crate::execution::WindowsNativeMechanism;
+use crate::execution::{TargetOs, WindowsNativeMechanism};
+use crate::policy::isolation::network::proxied;
 use crate::policy::{Policy, TransportType};
 
 use super::super::SpawnOptions;
@@ -94,7 +95,23 @@ pub(crate) fn os_controls(
             )),
         ),
         fs_control,
-        if policy.network.outbound.deny_all_others {
+        if proxied(policy, TargetOs::Windows) {
+            control(
+                "os.net.outbound",
+                ControlLayer::Os,
+                "appcontainer + connect-proxy",
+                match lpac {
+                    true => ControlState::NotApplied,
+                    false => ControlState::Planned,
+                },
+                Some(match lpac {
+                    true => "programs cannot use sockets under LPAC — the launch refuses".into(),
+                    false => "no network capabilities are granted, so the process reaches only \
+                              the CONNECT proxy, which judges every TCP connection"
+                        .into(),
+                }),
+            )
+        } else if policy.network.outbound.deny_all_others {
             control(
                 "os.net.outbound",
                 ControlLayer::Os,
@@ -516,7 +533,12 @@ fn windows_success_observation(
                     _ => String::new(),
                 })
                 .collect::<Vec<_>>();
-            let reason = if caps.is_empty() {
+            let behind_proxy = c.mechanism.contains("connect-proxy");
+            let reason = if caps.is_empty() && behind_proxy {
+                "the token of the suspended process had no network capability, and the CONNECT \
+                 proxy was listening for it before it ran"
+                    .to_string()
+            } else if caps.is_empty() {
                 "no network capability SIDs in the container token — \
                  outbound stays default-deny"
                     .to_string()
@@ -748,6 +770,7 @@ pub(crate) fn windows_spawn_outcome(
             e.stage,
             WinStage::Profile
                 | WinStage::Grants
+                | WinStage::Proxy
                 | WinStage::ProcessSetup
                 | WinStage::Probe
                 | WinStage::PolicyCheck
@@ -826,6 +849,18 @@ pub(in crate::warden) fn unrecorded_grants_limitation(reason: &str) -> String {
     )
 }
 
+/// What a process behind the CONNECT proxy cannot do, whatever its policy
+/// allows.
+const CONNECT_PROXY_LIMITS: &str = "the allowed destinations are reached through a proxy of \
+     mcp-writ, named in HTTPS_PROXY and ALL_PROXY, and only with TCP: a program that does not \
+     use these variables, and UDP, do not get out. Host names are not resolved inside the \
+     sandbox. Loopback, link-local and multicast addresses are refused, except for the ports of \
+     this machine that the policy names. A private address is refused unless a rule names it or \
+     its range; a host name or '*' does not, and beside an 'allow host=\"*\"' for every port no \
+     rule does. Without a 'deny', 'allow host=\"*\"' for every port opens private addresses too, \
+     but no port of this machine. That WebDAV paths (\\\\host@port\\share) do not get out either \
+     is not confirmed.";
+
 pub(crate) fn os_limitations(
     policy: &Policy,
     out: &mut Vec<String>,
@@ -893,6 +928,10 @@ pub(crate) fn os_limitations(
          the warden tests, not by this report."
             .to_string(),
     );
+    if proxied(policy, TargetOs::Windows) {
+        out.push(CONNECT_PROXY_LIMITS.to_string());
+        return;
+    }
     out.push(
         "AppContainer network capabilities are all-or-none; per-destination \
          outbound rules are not expressible and stay RPC-layer checks."
@@ -907,13 +946,16 @@ pub(crate) fn os_limitations(
 }
 
 /// Per-layer egress disposition on Windows — the strings live in the
-/// `windows-appcontainer`/`windows-psec` rows of
+/// `windows-appcontainer`/`windows-connect-proxy`/`windows-psec` rows of
 /// [`crate::enforcement::capability`].
 pub(crate) fn os_egress_layer_status(
-    _policy: &Policy,
+    policy: &Policy,
     mechanism: WindowsNativeMechanism,
 ) -> (EgressLayerStatus, EgressLayerStatus) {
     match mechanism {
+        WindowsNativeMechanism::AppContainer if proxied(policy, TargetOs::Windows) => {
+            crate::enforcement::capability::WINDOWS_CONNECT_PROXY.egress_status()
+        }
         WindowsNativeMechanism::Psec => {
             crate::enforcement::capability::WINDOWS_PSEC.egress_status()
         }

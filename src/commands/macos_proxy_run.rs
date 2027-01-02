@@ -619,11 +619,13 @@ mod imp {
             policy_context.clone(),
         );
         let proxy = Arc::new(ConnectProxy::new(ConnectProxyConfig {
-            listener,
+            listeners: vec![listener],
             expected_auth: connect_proxy::expected_auth(&endpoint.token),
             gate,
             grants,
             outbound: Arc::new(policy.network.outbound.clone()),
+            // The sandbox opens them to the process itself.
+            this_machine: Vec::new(),
             stats: stats_state.clone(),
         }));
         let mut proxy_task = tokio::spawn(async move { proxy.run().await });

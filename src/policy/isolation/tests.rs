@@ -209,7 +209,6 @@ fn each_mechanism_names_the_network_rules_it_cannot_keep() {
     const NO_PORT: &str = "only a port of this machine";
     const LISTEN: &str = "accept connections";
     const LOCAL: &str = "on all loopback addresses";
-    const EXCEPT: &str = "cannot be kept from single destinations";
     let windows = target(TargetOs::Windows);
     let targets = [
         target(TargetOs::Linux),
@@ -225,84 +224,88 @@ fn each_mechanism_names_the_network_rules_it_cannot_keep() {
     let cases = [
         ("", [None; 4]),
         (r#"deny host="*""#, [None; 4]),
-        (r#"allow host="192.0.2.1""#, [None, None, load, None]),
+        (r#"allow host="192.0.2.1""#, [None, None, None, None]),
         (
             r#"allow host="192.0.2.1" port=443"#,
-            [None, None, load, load],
+            [None, None, None, load],
         ),
-        (r#"allow host="a.test" port=443"#, [None, None, load, load]),
+        (r#"allow host="a.test" port=443"#, [None, None, None, load]),
         (
             r#"allow host="a.test" proto="any""#,
-            [None, Some(UDP), load, load],
+            [None, Some(UDP), Some(UDP), load],
         ),
-        (r#"allow cidr="192.0.2.0/24""#, [None, None, load, load]),
+        (r#"allow cidr="192.0.2.0/24""#, [None, None, None, load]),
         (
             r#"allow host="localhost""#,
-            [None, Some(NO_PORT), load, load],
+            [None, Some(NO_PORT), Some(NO_PORT), load],
         ),
         (
             r#"allow cidr="127.0.0.0/8" port=8080"#,
-            [None, Some(NO_PORT), load, load],
+            [None, Some(NO_PORT), Some(NO_PORT), load],
         ),
         (
             r#"allow host="169.254.169.254""#,
-            [None, Some(NO_PORT), load, None],
+            [None, Some(NO_PORT), Some(NO_PORT), None],
         ),
         (
             r#"allow cidr="224.0.0.0/4""#,
-            [None, Some(NO_PORT), load, load],
+            [None, Some(NO_PORT), Some(NO_PORT), load],
         ),
-        (r#"allow cidr="64:ff9b::/96""#, [None, None, load, load]),
+        (r#"allow cidr="64:ff9b::/96""#, [None, None, None, load]),
         (
             r#"allow host="localhost" port=8080"#,
-            [None, None, load, load],
+            [None, None, None, load],
         ),
         (
             r#"allow host="localhost" port=8080 proto="any""#,
-            [None, Some(UDP), load, load],
+            [None, Some(UDP), Some(UDP), load],
         ),
         (
             r#"allow host="localhost" port=8080; deny host="192.0.2.1"; deny host="a.test""#,
-            [None, None, load, load],
+            [None, None, None, load],
         ),
         (
             r#"allow host="localhost" port=8080; deny cidr="127.0.0.0/8""#,
-            [None, Some(LOCAL), load, load],
+            [None, Some(LOCAL), None, load],
         ),
         (
             r#"allow host="localhost" port=8080; deny cidr="0.0.0.0/0""#,
-            [None, Some(LOCAL), load, load],
+            [None, Some(LOCAL), None, load],
         ),
         (
             r#"allow host="localhost" port=8080; deny host="::1""#,
-            [None, Some(LOCAL), load, load],
+            [None, Some(LOCAL), None, load],
         ),
         (
             r#"allow host="localhost" port=8080; deny cidr="::ffff:127.0.0.1/128""#,
-            [None, Some(LOCAL), load, load],
+            [None, Some(LOCAL), None, load],
         ),
         (
             r#"allow host="127.0.0.1" port=8080; deny host="localhost""#,
-            [None, Some(LOCAL), load, load],
+            [None, Some(LOCAL), None, load],
         ),
         // So it is beside what the proxy reaches.
         (
             r#"allow host="192.0.2.1"; allow host="localhost" port=8080; deny host="127.0.0.1""#,
-            [None, Some(LOCAL), load, load],
+            [None, Some(LOCAL), None, load],
         ),
-        (r#"allow host="*" port=443"#, [None, None, load, load]),
-        (r#"allow host="*""#, [None, None, Some(LISTEN), load]),
+        (r#"allow host="*" port=443"#, [None, None, None, load]),
+        (r#"allow host="*""#, [None, None, None, load]),
         (
             r#"allow host="*"; deny host="a.test""#,
-            [None, None, Some(EXCEPT), load],
+            [None, None, None, load],
         ),
         // The port is not opened: the proxy judges every connection.
         (
             r#"allow host="*"; allow host="127.0.0.1" port=8080; deny cidr="127.0.0.0/8""#,
-            [None, None, Some(EXCEPT), load],
+            [None, None, None, load],
         ),
         (
             r#"inbound allow=#true"#,
+            [Some(LISTEN), Some(LISTEN), Some(LISTEN), load],
+        ),
+        (
+            r#"allow host="192.0.2.1"; inbound allow=#true"#,
             [Some(LISTEN), Some(LISTEN), Some(LISTEN), load],
         ),
         (
@@ -337,17 +340,22 @@ fn each_mechanism_names_the_network_rules_it_cannot_keep() {
                 .map(|p| (p.worker.as_deref().unwrap(), &p.policy));
             let found = launch::network_refusal(processes, to);
             match (expected, &found) {
-                // What `sandbox-exec` does by itself needs no proxy.
-                (None, None) if to.workload_os == TargetOs::MacOs => {
-                    let by_itself = ["", r#"deny host="*""#, r#"allow host="*""#];
-                    let plain = by_itself.contains(network)
-                        || network.contains("localhost")
-                        || network.contains("inbound");
+                // What `sandbox-exec` or an AppContainer does by itself needs
+                // no proxy.
+                (None, None)
+                    if to.workload_os == TargetOs::MacOs
+                        || mechanism == Some(WindowsNativeMechanism::AppContainer) =>
+                {
+                    let macos = to.workload_os == TargetOs::MacOs;
+                    let plain = ["", r#"deny host="*""#].contains(network)
+                        || network.contains("inbound")
+                        || macos
+                            && (*network == r#"allow host="*""# || network.contains("localhost"));
                     let workers = launch::processes(&policy, to).unwrap();
                     let is_a = |w: &&launch::ProcessPlan| w.worker.as_deref() == Some("a");
                     let worker = workers.iter().find(is_a).unwrap();
                     assert_eq!(
-                        super::network::needs_proxy(&worker.policy),
+                        super::network::needs_proxy(&worker.policy, to.workload_os),
                         !plain,
                         "{case}"
                     );
@@ -505,10 +513,10 @@ fn network_and_process_permissions_separate_workers() {
     }
 }
 
-/// On macOS a `*` does not open private addresses, and no range opens a port
-/// of this machine. A tool that may go there must not share a process with one
-/// that may not, and its process is not the smaller one. Elsewhere the wider
-/// rule includes the address.
+/// Through the proxy of macOS and Windows a `*` does not open private addresses,
+/// and no range opens a port of this machine. A tool that may go there must not
+/// share a process with one that may not, and its process is not the smaller
+/// one. On Linux the wider rule includes the address.
 #[test]
 fn an_address_that_a_wider_rule_does_not_open_makes_its_own_worker() {
     let any = r#"allow host="*" port=8080"#;
@@ -533,11 +541,11 @@ fn an_address_that_a_wider_rule_does_not_open_makes_its_own_worker() {
             &format!("network {{ {wide} }}"),
             &format!("network {{ {wide}; {more} }}"),
         );
-        for os in [TargetOs::MacOs, TargetOs::Linux] {
+        for os in [TargetOs::MacOs, TargetOs::Windows, TargetOs::Linux] {
             let to = target(os);
             let (policy, _) = load("wider_rule", &text, &to).unwrap();
             let plan = plan_policy(&policy, &to).unwrap();
-            if apart && os == TargetOs::MacOs {
+            if apart && os != TargetOs::Linux {
                 assert_eq!(tools(&plan), [vec!["a"], vec!["b"]], "{wide}; {more}");
                 assert!(plan.workers[0].control, "{wide}; {more}");
             } else {
@@ -551,8 +559,34 @@ fn an_address_that_a_wider_rule_does_not_open_makes_its_own_worker() {
         &format!("network {{ {most} }}"),
         r#"network { allow cidr="10.0.0.0/8" port=8080 }"#,
     );
-    let err = load("open_but", &text, &target(TargetOs::MacOs)).unwrap_err();
-    assert!(err.contains("control=\"tool name\""), "{err}");
+    for os in [TargetOs::MacOs, TargetOs::Windows] {
+        let err = load("open_but", &text, &target(os)).unwrap_err();
+        assert!(err.contains("control=\"tool name\""), "{err}");
+    }
+    // Without the exception it is, and this machine is too except on Windows.
+    for (rule, os, smaller) in [
+        (
+            r#"allow cidr="10.0.0.0/8" port=8080"#,
+            TargetOs::MacOs,
+            true,
+        ),
+        (
+            r#"allow cidr="10.0.0.0/8" port=8080"#,
+            TargetOs::Windows,
+            true,
+        ),
+        (r#"allow host="localhost" port=8080"#, TargetOs::MacOs, true),
+        (
+            r#"allow host="localhost" port=8080"#,
+            TargetOs::Windows,
+            false,
+        ),
+    ] {
+        let all = r#"network { allow host="*" }"#;
+        let text = two(r#"workers "split""#, all, &format!("network {{ {rule} }}"));
+        let found = load("open_all", &text, &target(os));
+        assert_eq!(found.is_ok(), smaller, "{rule} on {os:?}: {found:?}");
+    }
     // A public one is, so its worker has the smaller permissions.
     for wide in [any, most] {
         let text = two(
@@ -560,11 +594,13 @@ fn an_address_that_a_wider_rule_does_not_open_makes_its_own_worker() {
             &format!("network {{ {wide} }}"),
             r#"network { allow host="1.1.1.1" port=8080 }"#,
         );
-        let to = target(TargetOs::MacOs);
-        let (policy, _) = load("public", &text, &to).unwrap();
-        let plan = plan_policy(&policy, &to).unwrap();
-        assert_eq!(tools(&plan), [vec!["a"], vec!["b"]], "{wide}");
-        assert!(plan.workers[1].control, "{wide}");
+        for os in [TargetOs::MacOs, TargetOs::Windows] {
+            let to = target(os);
+            let (policy, _) = load("public", &text, &to).unwrap();
+            let plan = plan_policy(&policy, &to).unwrap();
+            assert_eq!(tools(&plan), [vec!["a"], vec!["b"]], "{wide}");
+            assert!(plan.workers[1].control, "{wide}");
+        }
     }
 }
 
@@ -712,6 +748,24 @@ fn read_only_arguments_that_reach_writable_places_warn() {
     let split = two("workers \"split\" control=\"a\"", a, b);
     let (_, split) = load("warn_split", &split, &to).unwrap();
     assert!(messages(&split, LoadWarningKind::WriteOverlap).is_empty());
+}
+
+#[test]
+fn everything_that_is_only_tcp_warns() {
+    let container = target(TargetOs::Windows);
+    let of = |rules: &str, to: &ExecutionTarget| {
+        let split = "workers \"split\" control=\"a\"";
+        let text = two(split, "", &format!("network {{ {rules} }}"));
+        let (_, diagnostics) = load("tcp_only", &text, to).unwrap();
+        messages(&diagnostics, LoadWarningKind::TcpOnly)
+    };
+    let all = r#"allow host="*""#;
+    let found = of(all, &container);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("only for TCP"), "{found:?}");
+    assert!(of(&format!("{all}; inbound allow=#true"), &container).is_empty());
+    assert!(of(r#"allow host="*" port=443"#, &container).is_empty());
+    assert!(of(all, &target(TargetOs::MacOs)).is_empty());
 }
 
 #[cfg(unix)]
@@ -1197,11 +1251,20 @@ server "idle" { runtime { process { allow } } }
 fn target_limits_apply_to_each_worker() {
     let text = "policy version=4\nserver \"s\" { workers \"split\" control=\"b\"\n\
                 tool \"a\" { network { allow host=\"192.0.2.1\" port=443 } }\ntool \"b\" {}\n}\n";
-    let windows = target(TargetOs::Windows)
-        .with_native_windows_mechanism(WindowsNativeMechanism::AppContainer);
-    let err = load("limits_ac", text, &windows).unwrap_err();
+    let windows = target(TargetOs::Windows);
+    for to in [&windows, &target(TargetOs::MacOs)] {
+        load("limits", text, to).unwrap();
+    }
+    let psec = windows
+        .clone()
+        .with_native_windows_mechanism(WindowsNativeMechanism::Psec);
+    let err = load("limits_psec", text, &psec).unwrap_err();
+    assert!(err.contains("port/protocol qualifiers"), "{err}");
+    // Older versions have no proxy.
+    let older = "policy version=3\ndefaults { network { allow host=\"192.0.2.1\" port=443 } }\n\
+                 server \"s\" { tool \"a\" {} }\n";
+    let err = load("limits_v3", older, &windows).unwrap_err();
     assert!(err.contains("per-destination"), "{err}");
-    load("limits_mac", text, &target(TargetOs::MacOs)).unwrap();
 }
 
 #[test]

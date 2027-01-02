@@ -2001,6 +2001,7 @@ async fn session_finish_revokes_grants_while_another_handle_owner_exists() {
         stdout: None,
         unotify_listener: None,
         inner: RunningChildInner::Windows(child.clone()),
+        connect_proxy: None,
     };
     session_child
         .finish_windows_sandbox()

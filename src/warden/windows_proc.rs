@@ -74,7 +74,7 @@ pub(super) use spawn::{spawn_inner_psec, spawn_unsandboxed};
 ///
 /// This struct owns the process handle and pipe handles. They are closed on `Drop`.
 pub struct WindowsChild {
-    process_handle: HANDLE,
+    pub(in crate::warden) process_handle: HANDLE,
     job_handle: HANDLE,
     events: Option<OwnedHandle>,
     pub stdin: Option<std::fs::File>,

@@ -205,8 +205,9 @@ pub struct PolicyWarningRecord {
     /// one file of exactly that name), `tool-union`
     /// (up to version 3, a grant reaches tools that do not declare it),
     /// `write-overlap` (version 4, a read-only argument can name a place
-    /// its worker may write), or `missing-path` (version 4, an allowed
-    /// path does not exist).
+    /// its worker may write), `missing-path` (version 4, an allowed
+    /// path does not exist), or `tcp-only` (version 4, every destination is
+    /// allowed, but Windows opens less).
     pub kind: String,
     /// The file whose declaration the warning names.
     pub file: String,

@@ -371,6 +371,15 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
                 "remove the denied path, use LPAC with no deny/grant overlap, or select \
                  psec"
                     .to_string()
+            } else if crate::policy::isolation::network::proxied(
+                process,
+                crate::execution::TargetOs::Windows,
+            ) {
+                match http_transport {
+                    true => "use stdio transport, and leave MCP_WRIT_WINDOWS_LPAC unset",
+                    false => "unset MCP_WRIT_WINDOWS_LPAC",
+                }
+                .to_string()
             // Mirror the runtime refusal order: the unrestricted-egress check
             // fires before HTTP, so a stdio-only suggestion must not hide the
             // network change that still has to accompany it.

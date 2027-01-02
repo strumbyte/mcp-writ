@@ -549,6 +549,20 @@ fn env_key_eq(a: &OsStr, b: &OsStr) -> bool {
     }
 }
 
+/// Variables to set, or to take away where there is no value.
+#[cfg(any(target_os = "macos", windows, test))]
+pub(super) type EnvChanges = Vec<(&'static str, Option<String>)>;
+
+#[cfg(windows)]
+pub(super) fn change_env(pairs: &mut Vec<(OsString, OsString)>, changes: &EnvChanges) {
+    for (name, value) in changes {
+        match value {
+            Some(value) => upsert_env(pairs, name.into(), value.into()),
+            None => pairs.retain(|(key, _)| !env_key_eq(key, OsStr::new(name))),
+        }
+    }
+}
+
 fn upsert_env(pairs: &mut Vec<(OsString, OsString)>, key: OsString, value: OsString) {
     if let Some(existing) = pairs.iter_mut().find(|(k, _)| env_key_eq(k, &key)) {
         existing.0 = key;

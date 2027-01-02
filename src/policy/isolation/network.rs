@@ -32,17 +32,11 @@ pub(crate) fn refusal(worker: &Policy, target: &ExecutionTarget) -> Option<Strin
         (TargetOs::Windows, _) => match (listens, closed) {
             (true, true) => Some(only_when_open("")),
             (true, false) if excepts => Some(only_when_open(" and no 'deny'")),
-            // Without an allowed destination there is nothing to leave out.
-            (false, false) if excepts => Some(
-                "cannot be kept from single destinations: all of them or none; remove the 'deny', \
-                 or list what it may reach and use --windows-mechanism psec"
-                    .to_string(),
-            ),
-            (false, false) => Some(
-                "may connect to any destination only if it may also accept connections; write \
-                 'inbound allow=#true' beside 'allow host=\"*\"', in the same tool"
-                    .to_string(),
-            ),
+            (false, true) => {
+                let rules = outbound.egress_rules();
+                let mut allows = rules.iter().filter(|r| r.allow);
+                allows.find_map(|rule| proxied_rule(rule, "Windows"))
+            }
             _ => None,
         },
         (TargetOs::MacOs, _) => match (listens, closed) {
@@ -50,7 +44,10 @@ pub(crate) fn refusal(worker: &Policy, target: &ExecutionTarget) -> Option<Strin
             (true, false) if excepts => Some(only_when_open(" and no 'deny'")),
             (false, true) => {
                 let rules = outbound.egress_rules();
-                let refused = rules.iter().filter(|r| r.allow).find_map(macos_rule);
+                let refused = rules
+                    .iter()
+                    .filter(|r| r.allow)
+                    .find_map(|rule| proxied_rule(rule, "macOS"));
                 refused.or_else(|| local_port_denied(outbound, &rules))
             }
             _ => None,
@@ -66,19 +63,20 @@ fn no_listener(mechanism: &str) -> String {
     )
 }
 
-/// Why a process on macOS cannot be given `rule`, an `allow`, by itself.
-fn macos_rule(rule: &EgressRule) -> Option<String> {
+/// Why a process on `system`, where the CONNECT proxy limits its
+/// destinations, cannot be given `rule`, an `allow`, by itself.
+fn proxied_rule(rule: &EgressRule, system: &str) -> Option<String> {
     if matches!(rule.dest, EgressDest::Unix(_)) || is_local_port(rule) {
         return None;
     }
     if rule.proto.covers(EgressProto::Udp) {
         return Some(format!(
-            "cannot be allowed '{}' on macOS, which limits destinations only for TCP; leave \
+            "cannot be allowed '{}' on {system}, which limits destinations only for TCP; leave \
              'proto' out",
             rule.describe()
         ));
     }
-    // The proxy does not go there, and the sandbox needs a port.
+    // The proxy does not go there, and a port of this machine has to be named.
     let on_this_machine = match &rule.dest {
         EgressDest::Host(name) => {
             name == "localhost"
@@ -91,7 +89,7 @@ fn macos_rule(rule: &EgressRule) -> Option<String> {
     };
     on_this_machine.then(|| {
         format!(
-            "cannot be allowed '{}' on macOS: of addresses that belong to one machine or its \
+            "cannot be allowed '{}' on {system}: of addresses that belong to one machine or its \
              link, only a port of this machine can be allowed, as in 'allow host=\"localhost\" \
              port=8080'",
             rule.describe()
@@ -100,18 +98,38 @@ fn macos_rule(rule: &EgressRule) -> Option<String> {
 }
 
 /// Whether the process of `worker`, a policy that [`refusal`] has nothing
-/// against on macOS, needs the CONNECT proxy there: `sandbox-exec` can open
-/// the network, close it, or open ports of this machine.
+/// against, needs the CONNECT proxy on `os`. By itself, `sandbox-exec` can
+/// open the network, close it, or open ports of this machine, and an
+/// AppContainer can close it, or open it together with listening.
 #[cfg(any(test, not(target_os = "linux")))]
-pub(crate) fn needs_proxy(worker: &Policy) -> bool {
+pub(crate) fn needs_proxy(worker: &Policy, os: TargetOs) -> bool {
+    let windows = os == TargetOs::Windows;
     let outbound = &worker.network.outbound;
     if !outbound.deny_all_others {
-        return !outbound.denied_hosts.is_empty() || !outbound.denied_cidrs.is_empty();
+        return match windows {
+            true => !worker.network.inbound.allow_listen,
+            false => !opens_everything(worker),
+        };
     }
     let rules = outbound.egress_rules();
-    rules
-        .iter()
-        .any(|r| r.allow && !matches!(r.dest, EgressDest::Unix(_)) && !is_local_port(r))
+    rules.iter().any(|r| {
+        r.allow && !matches!(r.dest, EgressDest::Unix(_)) && (windows || !is_local_port(r))
+    })
+}
+
+/// Whether the process that gets the rules of `policy` is behind the CONNECT
+/// proxy on `os`, which older versions do not use there.
+#[cfg(any(test, not(target_os = "linux")))]
+pub(crate) fn proxied(policy: &Policy, os: TargetOs) -> bool {
+    policy.uses_isolation() && needs_proxy(policy, os)
+}
+
+/// Whether `worker` may connect to every destination, without exceptions.
+pub(crate) fn opens_everything(worker: &Policy) -> bool {
+    let outbound = &worker.network.outbound;
+    !outbound.deny_all_others
+        && outbound.denied_hosts.is_empty()
+        && outbound.denied_cidrs.is_empty()
 }
 
 /// Whether the process of `worker` needs a supervisor for its destinations in
@@ -157,7 +175,8 @@ fn local_port_denied(outbound: &OutboundPolicy, rules: &[EgressRule]) -> Option<
     ))
 }
 
-/// What `sandbox-exec` can allow by itself.
+/// A port of this machine: what `sandbox-exec` can allow by itself, and the
+/// only thing there that the proxy connects to on Windows.
 pub(crate) fn is_local_port(rule: &EgressRule) -> bool {
     match &rule.dest {
         EgressDest::Host(host) => {

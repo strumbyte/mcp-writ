@@ -481,7 +481,8 @@ server "my-mcp-server" {
   許可リスト、`no_new_privs`。許可したツールの `filesystem` 規則は
   プロセス共通の ruleset に合成されます。
 - **Windows:** AppContainer と Job Object、DACL 付与。OS の通信制御は
-  全拒否か無制限のいずれかで、宛先単位の OS 制御はありません。
+  全拒否か無制限のいずれかです。`policy version=4` では、ワーカーごとの
+  プロキシが宛先を制限します（TCP のみ）。
   opt-in の `--windows-mechanism psec`（条件付き・x86-64 のみ）は
   AppContainer 層を PSEC セキュリティ環境へ置き換え、IPv4 宛先単位の
   egress 制御を強制します — [プラットフォーム注記](docs/guide.ja.md#プラットフォーム注記windows)

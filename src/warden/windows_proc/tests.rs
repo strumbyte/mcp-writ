@@ -1243,6 +1243,7 @@ async fn finished_workload_leaves_a_live_descendant_for_job_teardown() {
         stdout: None,
         unotify_listener: None,
         inner: RunningChildInner::Windows(native.clone()),
+        connect_proxy: None,
     };
     // The competing owner releases the lock without terminating the Job.
     // Finalization must retry and then observe the descendant exit.

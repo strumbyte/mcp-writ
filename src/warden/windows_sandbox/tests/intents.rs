@@ -74,12 +74,12 @@ impl Drop for RestoreTestEnv {
     }
 }
 
-struct LpacTestEnv {
+pub(super) struct LpacTestEnv {
     _restore: RestoreTestEnv,
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
-fn enable_lpac_for_test() -> LpacTestEnv {
+pub(super) fn enable_lpac_for_test() -> LpacTestEnv {
     let guard = crate::warden::env::lock_process_env();
     let original = std::env::var_os("MCP_WRIT_WINDOWS_LPAC");
     // Safety: serialized by the process-env guard returned in LpacTestEnv.

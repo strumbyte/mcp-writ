@@ -309,7 +309,11 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                     "TCP through a proxy that the program has to use: host names, addresses and \
                      ports; a private address only where a rule names it or its range",
                 ),
-                (Unsupported, "all destinations or none"),
+                (
+                    Conditional,
+                    "TCP through a proxy that the program has to use: host names, addresses and \
+                     ports; a private address only where a rule names it or its range",
+                ),
                 (Conditional, "IPv4 addresses only"),
             ],
         ),
