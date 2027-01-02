@@ -937,7 +937,7 @@ impl EgressProfile {
     /// What `run` uses for `policy`, before its proxy has a port. Up to
     /// version 3 a destination beyond this machine is refused instead.
     pub(super) fn planned(policy: &Policy) -> Self {
-        if policy.uses_isolation() && crate::policy::isolation::network::needs_proxy(policy) {
+        if crate::policy::isolation::network::proxied(policy, TargetOs::MacOs) {
             Self::ConnectProxy {
                 proxy_port: 0,
                 library: Some(super::macos_proxy::library::planned_path()),

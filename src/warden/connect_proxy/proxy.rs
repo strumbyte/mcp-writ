@@ -21,7 +21,8 @@
 //!    they are judged and dialed as the v6 they are. Protected
 //!    destinations — loopback/link-local/unspecified/multicast, host
 //!    services on this network rather than sandbox endpoints —
-//!    refuse before any rule.
+//!    refuse before any rule, except for the ports of this machine that
+//!    a rule names where the process cannot go there by itself.
 //! 2. Authority parses to a name → `dnsgate::name_policy` evaluates it
 //!    (deny wins, `deny_all_others` applies). An allowed name is
 //!    resolved by the proxy *outside* the sandbox — as an absolute
@@ -42,7 +43,7 @@
 //! the answer is spliced.
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -100,11 +101,11 @@ pub(crate) struct ProxyStats {
     pub bytes_from_workload: AtomicU64,
 }
 
-/// Everything the accept loop needs. The listener is bound by the
-/// caller before the sandbox profile is generated — its port is part
-/// of the profile.
+/// Everything the accept loop needs. The listeners are bound by the
+/// caller before the process starts, which has to know their port. They
+/// share everything else.
 pub(crate) struct ConnectProxyConfig {
-    pub listener: TcpListener,
+    pub listeners: Vec<TcpListener>,
     /// Expected `Proxy-Authorization` credential — the client sends
     /// `Basic base64(<PROXY_USER>:<token>)` derived from the injected
     /// env URL's userinfo.
@@ -118,11 +119,15 @@ pub(crate) struct ConnectProxyConfig {
     /// The bound outbound policy — the name layer's input
     /// (`name_policy::evaluate` mirrors the Auditor's host rules).
     pub outbound: Arc<OutboundPolicy>,
+    /// What the policy names of this machine, where the process cannot go
+    /// there by itself. Everything else here stays refused. `gate` has to
+    /// allow it too.
+    pub this_machine: Vec<SocketAddr>,
     pub stats: Arc<ProxyStats>,
 }
 
 pub(crate) struct ConnectProxy {
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
     expected_auth: String,
     /// Pre-tunnel admission budget — stricter than the tunnel cap.
     handshake: Arc<tokio::sync::Semaphore>,
@@ -131,19 +136,21 @@ pub(crate) struct ConnectProxy {
     gate: Arc<FlowGate>,
     grants: Arc<DynamicAllowList>,
     outbound: Arc<OutboundPolicy>,
+    this_machine: Vec<SocketAddr>,
     stats: Arc<ProxyStats>,
 }
 
 impl ConnectProxy {
     pub fn new(cfg: ConnectProxyConfig) -> Self {
         Self {
-            listener: cfg.listener,
+            listeners: cfg.listeners,
             expected_auth: cfg.expected_auth,
             handshake: Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_HANDSHAKES)),
             tunnel: Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_TUNNELS)),
             gate: Arc::new(cfg.gate),
             grants: cfg.grants,
             outbound: cfg.outbound,
+            this_machine: cfg.this_machine,
             stats: cfg.stats,
         }
     }
@@ -161,6 +168,19 @@ impl ConnectProxy {
         self.run_until(std::future::pending()).await;
     }
 
+    /// The next connection to any of the listeners.
+    async fn accept(&self) -> io::Result<TcpStream> {
+        std::future::poll_fn(|cx| {
+            for listener in &self.listeners {
+                if let std::task::Poll::Ready(accepted) = listener.poll_accept(cx) {
+                    return std::task::Poll::Ready(accepted.map(|(stream, _peer)| stream));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
     /// [`Self::run`] until `stop`. When it returns, every handler has ended.
     pub async fn run_until(self: Arc<Self>, stop: impl Future<Output = ()>) {
         let mut handlers = HandlerSet::default();
@@ -169,14 +189,14 @@ impl ConnectProxy {
             // Reap finished handlers so the JoinSet stays small.
             while handlers.0.try_join_next().is_some() {}
             let accepted = tokio::select! {
-                accepted = self.listener.accept() => accepted,
+                accepted = self.accept() => accepted,
                 () = &mut stop => {
                     handlers.shutdown().await;
                     return;
                 }
             };
             match accepted {
-                Ok((stream, _peer)) => {
+                Ok(stream) => {
                     let Ok(permit) = self.handshake.clone().try_acquire_owned() else {
                         self.stats
                             .rejected_saturated
@@ -188,6 +208,9 @@ impl ConnectProxy {
                         me.handle_conn(stream, permit).await;
                     });
                 }
+                // Only the connection is gone: its program closed it before
+                // it was accepted.
+                Err(e) if connection_is_gone(&e) => {}
                 Err(e) => {
                     // EMFILE/ENFILE is transient pressure, not a dead
                     // listener — back off briefly rather than fail the
@@ -389,7 +412,14 @@ impl ConnectProxy {
             ConnectHost::Name(name) => {
                 let ev = name_policy::evaluate(&self.outbound, &name);
                 let canonical = ev.canonical.clone();
-                if let name_policy::Verdict::Deny(reason) = ev.verdict {
+                // No name server is asked about this machine, and a rule can
+                // name it by its address.
+                let here = self.this_machine_as(&canonical, port);
+                let unnamed =
+                    ev.verdict == name_policy::Verdict::Deny(name_policy::DenyReason::NotAllowed);
+                if let name_policy::Verdict::Deny(reason) = ev.verdict
+                    && !(unnamed && !here.is_empty())
+                {
                     self.stats.denied_name.fetch_add(1, Ordering::Relaxed);
                     self.gate
                         .denied_name(
@@ -402,7 +432,11 @@ impl ConnectProxy {
                         .await;
                     return Err(RESPONSE_403);
                 }
-                let ips = match resolve_name(&canonical, port).await {
+                let found = match here.is_empty() {
+                    true => resolve_name(&canonical, port).await,
+                    false => Some(here),
+                };
+                let ips = match found {
                     Some(v) if !v.is_empty() => v,
                     _ => {
                         self.stats.resolve_failed.fetch_add(1, Ordering::Relaxed);
@@ -494,7 +528,8 @@ impl ConnectProxy {
         // checks the endpoint, so a `deny cidr=` on either form binds,
         // while an `allow` covers only the endpoint the dial reaches.
         let endpoint = self.gate.judged_endpoint(ip);
-        if is_protected_dest(&endpoint) {
+        let named_here = self.this_machine.contains(&SocketAddr::new(endpoint, port));
+        if is_protected_dest(&endpoint) && !named_here {
             self.stats.denied_protected.fetch_add(1, Ordering::Relaxed);
             self.gate
                 .denied(EgressProto::Tcp, endpoint, port, "protected-dest", None)
@@ -520,6 +555,17 @@ impl ConnectProxy {
                 None
             }
         }
+    }
+}
+
+impl ConnectProxy {
+    /// The addresses of this machine that `name` stands for and a rule opens
+    /// at `port`.
+    fn this_machine_as(&self, name: &str, port: u16) -> Vec<IpAddr> {
+        let here = self.this_machine.iter();
+        here.filter(|here| name == "localhost" && here.port() == port)
+            .map(SocketAddr::ip)
+            .collect()
     }
 }
 
@@ -550,6 +596,12 @@ const RESPONSE_502: &[u8] =
     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const RESPONSE_503: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Whether accepting a connection failed only because it ended before.
+fn connection_is_gone(e: &io::Error) -> bool {
+    use io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
+    matches!(e.kind(), ConnectionAborted | ConnectionReset | Interrupted)
+}
 
 /// Whether accepting a connection failed only because too many are open.
 fn out_of_handles(e: &io::Error) -> bool {
@@ -1331,6 +1383,17 @@ mod tests {
 
     /// A proxy instance wired for `evaluate_ip` — the listener only
     /// needs to exist, never accept.
+    #[test]
+    fn only_a_lost_connection_keeps_the_proxy_running() {
+        use io::ErrorKind::{ConnectionAborted, ConnectionReset, InvalidInput, PermissionDenied};
+        for kind in [ConnectionAborted, ConnectionReset] {
+            assert!(connection_is_gone(&kind.into()), "{kind}");
+        }
+        for kind in [InvalidInput, PermissionDenied] {
+            assert!(!connection_is_gone(&kind.into()), "{kind}");
+        }
+    }
+
     async fn proxy_for_test(outbound: OutboundPolicy) -> ConnectProxy {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let evaluator = crate::warden::IpLayerEvaluator::new_connect_proxy(&outbound).unwrap();
@@ -1343,11 +1406,12 @@ mod tests {
             None,
         );
         ConnectProxy::new(ConnectProxyConfig {
-            listener,
+            listeners: vec![listener],
             expected_auth: expected_auth("t0ken"),
             gate,
             grants,
             outbound: Arc::new(outbound),
+            this_machine: Vec::new(),
             stats: Arc::new(ProxyStats::default()),
         })
     }

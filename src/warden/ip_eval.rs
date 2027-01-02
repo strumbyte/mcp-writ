@@ -77,8 +77,8 @@ impl AllowDest {
 enum Context {
     Unotify,
     Namespaced,
-    /// PR-11 macOS loopback CONNECT proxy: every outbound TCP flow in
-    /// the sandbox is pinned to the proxy by SBPL, so *all* TCP egress
+    /// The loopback CONNECT proxy: every outbound TCP flow in the sandbox
+    /// is pinned to the proxy by SBPL or an AppContainer, so *all* TCP egress
     /// is evaluated — but UDP has no CONNECT equivalent and is fully
     /// kernel-denied, so UDP-capable allow rules stay unenforced.
     ConnectProxy,
@@ -111,6 +111,9 @@ pub struct IpLayerEvaluator {
     denied_cidrs: Vec<String>,
     allows: Vec<AllowRule>,
     nat64_prefixes: Vec<host::Nat64Prefix>,
+    /// Whether the CONNECT proxy keeps to addresses outside protected space
+    /// unless a rule names them.
+    only_public: bool,
 }
 
 impl IpLayerEvaluator {
@@ -131,14 +134,24 @@ impl IpLayerEvaluator {
         Self::build(outbound, Context::Namespaced)
     }
 
-    /// PR-11 variant for the macOS loopback CONNECT proxy: the sandbox
+    /// PR-11 variant for the loopback CONNECT proxy: the sandbox
     /// pins all outbound TCP to the proxy, so every TCP connect is
-    /// evaluated — but UDP has no proxy path at all (the SBPL profile
+    /// evaluated — but UDP has no proxy path at all (the sandbox
     /// denies it outright), so a UDP-capable allow rule is dead policy
     /// rather than a visibility gap and the warning says so.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub fn new_connect_proxy(outbound: &OutboundPolicy) -> Result<Self, String> {
         Self::build(outbound, Context::ConnectProxy)
+    }
+
+    /// For a policy that opens every destination, private addresses too,
+    /// where only the proxy stands between it and the process.
+    #[cfg(any(target_os = "macos", windows, test))]
+    pub fn with_private_addresses(self) -> Self {
+        Self {
+            only_public: false,
+            ..self
+        }
     }
 
     fn build(outbound: &OutboundPolicy, ctx: Context) -> Result<Self, String> {
@@ -210,7 +223,7 @@ impl IpLayerEvaluator {
                     "allow host=<name> rules authorize the resolved *addresses* — \
                      co-hosted services on those IPs share the grant (the \
                      sockaddr layer cannot verify SNI/authority); name-exact \
-                     enforcement needs the macOS CONNECT proxy"
+                     enforcement needs the CONNECT proxy"
                 ),
             }
         }
@@ -224,7 +237,7 @@ impl IpLayerEvaluator {
                 ),
                 Context::ConnectProxy => tracing::warn!(
                     "a UDP-capable allow rule exists (proto=udp/any) — the \
-                     CONNECT proxy terminates TCP only and the SBPL profile \
+                     CONNECT proxy terminates TCP only and the sandbox \
                      denies all UDP egress, so this rule's UDP coverage is \
                      unenforced on this path"
                 ),
@@ -291,6 +304,7 @@ impl IpLayerEvaluator {
             denied_cidrs: outbound.denied_cidrs.clone(),
             allows,
             nat64_prefixes,
+            only_public: matches!(ctx, Context::ConnectProxy),
         })
     }
 
@@ -384,11 +398,8 @@ impl IpLayerEvaluator {
         // unless the operator spelled the range). It is passed over rather
         // than refused here, so that it hides no rule that names the
         // address; without one, the flow is refused below.
-        let names_too_little = |r: &AllowRule| {
-            matches!(self.ctx, Context::ConnectProxy)
-                && protected
-                && matches!(r.dest, AllowDest::Any)
-        };
+        let names_too_little =
+            |r: &AllowRule| self.only_public && protected && matches!(r.dest, AllowDest::Any);
         if let Some(rule) = self.allows.iter().find(|r| {
             r.dest.matches(&endpoint)
                 && r.proto.covers(proto)
@@ -413,8 +424,7 @@ impl IpLayerEvaluator {
             // refuses unconditionally — it is the *only* TCP path for
             // a name-allowed workload, so a resolvable-to-LAN name
             // there is the SSRF hole itself, whatever the posture.
-            let proxy = matches!(self.ctx, Context::ConnectProxy);
-            return if self.deny_all_others || proxy {
+            return if self.deny_all_others || self.only_public {
                 IpVerdict::Deny {
                     decision: "protected-endpoint",
                     rule: None,
@@ -434,7 +444,7 @@ impl IpLayerEvaluator {
         }
         // The CONNECT proxy never dials protected space on `open`
         // posture either — the same SSRF hole, no grant needed.
-        if matches!(self.ctx, Context::ConnectProxy) && protected {
+        if self.only_public && protected {
             return IpVerdict::Deny {
                 decision: "protected-endpoint",
                 rule: None,

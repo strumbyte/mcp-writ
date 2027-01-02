@@ -7,7 +7,6 @@ use crate::enforcement::{LaunchOutcome, LaunchReport};
 use crate::error::AuditorError;
 use crate::runtime::lifecycle::{self, SessionAuditContext};
 use crate::stop_signal::{StopSignal, StopSignals};
-#[cfg(unix)]
 use crate::warden::EGRESS_PROXY_LOST;
 use crate::warden::{ExitObserved, RunningChild};
 
@@ -258,9 +257,6 @@ async fn settle_outcome(
             // The deadline may have elapsed during the sweep of an already
             // exited leader. Reap it without discarding its original status.
             let natural_exit = child.wait_for_natural_exit().await;
-            #[cfg(not(unix))]
-            let crate::warden::NaturalExit::Exited(status) = natural_exit;
-            #[cfg(unix)]
             let status = match natural_exit {
                 crate::warden::NaturalExit::Exited(status) => status,
                 crate::warden::NaturalExit::SupervisionLost(reason) => {
@@ -321,20 +317,17 @@ async fn settle_outcome(
 }
 
 async fn settle_relay_exit(child: &mut RunningChild, relay_code: i32) -> (i32, LaunchOutcome) {
-    #[cfg(unix)]
     if child.egress_proxy_lost() {
         return supervision_lost_settlement();
     }
     let settled = settled_exit_status(child).await;
     let settled_result = settle_outcome(child, relay_code, settled).await;
-    #[cfg(unix)]
     if child.egress_proxy_lost() {
         return supervision_lost_settlement();
     }
     settled_result
 }
 
-#[cfg(unix)]
 fn supervision_lost_settlement() -> (i32, LaunchOutcome) {
     (
         1,
@@ -522,7 +515,6 @@ async fn audit_failed_exit(
 /// loss: kill the workload (fail-closed), record the session outcome, exit
 /// nonzero. There is no degraded mode to continue under — the proxy is the
 /// workload's only way out and its evaluator is gone.
-#[cfg(unix)]
 async fn supervision_lost_exit(
     mut child: RunningChild,
     relay: &mut JoinHandle<Result<(), AuditorError>>,
@@ -925,7 +917,6 @@ async fn wait_interruptible(
             &withheld_relay,
             leader_exited,
         ) => {
-            #[cfg(unix)]
             if child.egress_proxy_lost() {
                 return supervision_lost_exit(
                     child,
@@ -983,7 +974,6 @@ async fn wait_interruptible(
                     child.quiesce_proxy().await;
                     finish_session(child, &audit_logger, session, "wait_error", report, outcome, 1).await
                 }
-                #[cfg(unix)]
                 crate::warden::NaturalExit::SupervisionLost(reason) => {
                     supervision_lost_exit(child, &mut auditor_handle, audit_logger, session, report, reason).await
                 }
@@ -1027,7 +1017,6 @@ async fn wait_pid1_unix(
             &withheld_relay,
             leader_exited,
         ) => {
-            #[cfg(unix)]
             if child.egress_proxy_lost() {
                 return supervision_lost_exit(
                     child,
@@ -1094,7 +1083,6 @@ async fn wait_pid1_unix(
                     child.quiesce_proxy().await;
                     finish_session(child, &audit_logger, session, "wait_error", report, outcome, 1).await
                 }
-                #[cfg(unix)]
                 crate::warden::NaturalExit::SupervisionLost(reason) => {
                     supervision_lost_exit(child, &mut auditor_handle, audit_logger, session, report, reason).await
                 }
@@ -1274,7 +1262,6 @@ async fn forward_signal_with_grace(
         // The supervision channel died mid-grace — the kill below is
         // already the required response; the session outcome records
         // the loss via `result.detail` downstream.
-        #[cfg(unix)]
         Ok(crate::warden::NaturalExit::SupervisionLost(reason)) => {
             tracing::error!("{reason}");
             let _ = child.kill().await;

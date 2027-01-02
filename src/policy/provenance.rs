@@ -526,7 +526,9 @@ pub struct LoadWarning {
     /// `tool-union` — up to version 3, a grant reaches tools that do not
     /// declare it; `write-overlap` — in version 4, a read-only argument
     /// can name a place its worker may write; `missing-path` — in
-    /// version 4, an allowed path does not exist here.
+    /// version 4, an allowed path does not exist here; `tcp-only` — in
+    /// version 4, a worker may connect to every destination, of which an
+    /// AppContainer opens only TCP and not this machine.
     pub kind: LoadWarningKind,
     /// The file whose declaration the warning names.
     pub file: PathBuf,
@@ -547,6 +549,7 @@ pub enum LoadWarningKind {
     ToolUnion,
     WriteOverlap,
     MissingPath,
+    TcpOnly,
 }
 
 impl LoadWarningKind {
@@ -562,6 +565,7 @@ impl LoadWarningKind {
             Self::ToolUnion => "tool-union",
             Self::WriteOverlap => "write-overlap",
             Self::MissingPath => "missing-path",
+            Self::TcpOnly => "tcp-only",
         }
     }
 }

@@ -16,7 +16,7 @@ use super::{
     ToolNetworkPolicy, ToolPolicy,
 };
 use crate::error::PolicyError;
-use crate::execution::ExecutionTarget;
+use crate::execution::{ExecutionTarget, WindowsNativeMechanism};
 
 pub(crate) mod carve;
 pub mod launch;
@@ -602,6 +602,22 @@ pub(crate) fn load_warnings(
             });
             seen.push(path);
         }
+    }
+    if target.effective_windows_mechanism() == Some(WindowsNativeMechanism::AppContainer) {
+        let narrower = plan.workers.iter().filter(|worker| {
+            network::opens_everything(&worker.process_policy)
+                && !worker.process_policy.network.inbound.allow_listen
+        });
+        out.extend(narrower.map(|worker| LoadWarning {
+            kind: LoadWarningKind::TcpOnly,
+            file: file.to_path_buf(),
+            line: None,
+            message: format!(
+                "worker '{}' may connect to any destination, which on Windows is so only for \
+                 TCP, and not for the ports of this machine",
+                worker.id.name
+            ),
+        }));
     }
     Ok(out)
 }

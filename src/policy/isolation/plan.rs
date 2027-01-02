@@ -592,13 +592,14 @@ fn rule_covers(outer: &EgressRule, inner: &EgressRule, os: TargetOs) -> bool {
     outer.proto.covers(inner.proto)
         && (outer.port.is_none() || outer.port == inner.port)
         && dest_covers(&outer.dest, &inner.dest)
-        && !(os == TargetOs::MacOs && opens_more_by_name(outer, inner))
+        && !(matches!(os, TargetOs::MacOs | TargetOs::Windows) && opens_more_by_name(outer, inner))
 }
 
-/// Whether `inner` can open on macOS what `outer` leaves closed, although that
-/// includes its destination. The proxy reaches a private address only if a
-/// rule names it or its range, which `*` does not, and the sandbox opens a
-/// port of this machine only for the rule that names it.
+/// Whether `inner` can open what `outer` leaves closed where the CONNECT proxy
+/// limits destinations, although that includes its destination. The proxy
+/// reaches a private address only if a rule names it or its range, which `*`
+/// does not, and a port of this machine is opened only for the rule that names
+/// it.
 fn opens_more_by_name(outer: &EgressRule, inner: &EgressRule) -> bool {
     let any = matches!(&outer.dest, EgressDest::Host(host) if host == "*");
     let private = || dest_cidr(&inner.dest).is_some_and(|c| host::cidr_touches_protected(&c));
@@ -847,10 +848,14 @@ fn authority_covers(outer: &Authority, inner: &Authority, os: TargetOs) -> bool 
         };
 
     let open = outer.open_egress.then(open_rule);
-    // Without a deny, macOS opens the network as a whole.
+    // Without a deny, macOS opens the network as a whole, and Windows all but
+    // this machine.
     let whole = outer.denied_hosts.is_empty() && outer.denied_cidrs.is_empty();
+    let apart = |rule: &EgressRule| {
+        matches!(rule.dest, EgressDest::Unix(_)) || (os == TargetOs::Windows && is_local_port(rule))
+    };
     let reaches = |rule: &EgressRule| {
-        (outer.open_egress && whole && !matches!(rule.dest, EgressDest::Unix(_)))
+        (outer.open_egress && whole && !apart(rule))
             || outer
                 .rules
                 .iter()

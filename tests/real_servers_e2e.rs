@@ -44,6 +44,11 @@ mod common;
 
 const TIMEOUT_SECS: u64 = 30;
 
+/// The first answer also waits for the launch. On Windows that writes an entry
+/// to each file the server may read, and how long this takes depends on how
+/// many there are and on what their permissions already hold.
+const LAUNCH_TIMEOUT_SECS: u64 = if cfg!(windows) { 120 } else { TIMEOUT_SECS };
+
 /// Serialize the per-server stages on Windows: concurrent guards grant the
 /// same shared fixture trees (`node/`, `python/.venv`) with per-process
 /// container SIDs, and a guard's teardown restores the pre-grant DACL,
@@ -415,7 +420,11 @@ impl GuardSession {
     }
 
     async fn recv(&mut self) -> Option<String> {
-        timeout(Duration::from_secs(TIMEOUT_SECS), async {
+        self.recv_within(TIMEOUT_SECS).await
+    }
+
+    async fn recv_within(&mut self, secs: u64) -> Option<String> {
+        timeout(Duration::from_secs(secs), async {
             loop {
                 match self.reader.next_line().await {
                     // JSON-RPC member order is not fixed: the filesystem
@@ -453,7 +462,7 @@ impl GuardSession {
         if !self.send(&req).await {
             return None;
         }
-        let resp = self.recv().await?;
+        let resp = self.recv_within(LAUNCH_TIMEOUT_SECS).await?;
         if json_has_error(&resp) {
             return None;
         }
@@ -902,12 +911,20 @@ fn stage1_discover_and_review(
 
 /// Canonicalized temp root so resolved paths compare cleanly. The `\\?\`
 /// verbatim prefix is stripped — it is neither a valid argv spelling for the
-/// servers nor a usable DACL-grant path.
+/// servers nor a usable DACL-grant path. Where other accounts may replace what
+/// is in the temporary folder, mcp-writ writes no policy there, so the root is
+/// then made where they may not.
 fn temp_root(prefix: &str) -> (TempDir, PathBuf) {
-    let t = tempfile::Builder::new()
+    let mut t = tempfile::Builder::new()
         .prefix(prefix)
         .tempdir()
         .expect("tempdir");
+    if cfg!(windows)
+        && mcp_writ::fspriv::require_parent_write_restricted(&t.path().join("probe")).is_err()
+        && let Some(restricted) = common::restricted_tempdir()
+    {
+        t = restricted;
+    }
     let root = t.path().canonicalize().expect("canonical temp root");
     let root = match root.to_string_lossy().strip_prefix(r"\\?\") {
         Some(rest) => PathBuf::from(rest),
@@ -2875,7 +2892,7 @@ async fn fetch_stages() {
 /// The servers with `policy version=4` and `workers "split"`: reading and
 /// writing tools in a process each. One tool that writes is only allowed to
 /// read, which nothing but the system can notice.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// On Windows only the one that connects is tried so far.
 mod split {
     use super::*;
 
@@ -2891,6 +2908,11 @@ mod split {
         let grants = host[open + 1..common::kdl_matching_brace(&host, open)]
             .replace("mode=\"read\"", "mode=\"exec\"")
             .replace("\"/dev\" mode=\"exec\"", "\"/dev\" mode=\"read\"");
+        // The `python.exe` of a venv on Windows starts the one it was made from.
+        let process = match cfg!(windows) && spec.runtime == "python" {
+            true => "    process { allow }\n",
+            false => "",
+        };
         let mut server = String::new();
         for name in example_tool_names(spec) {
             server.push_str(&match tools.iter().find(|(tool, _)| *tool == name) {
@@ -2901,7 +2923,7 @@ mod split {
         }
         format!(
             "policy version=4\nextends \"{}\"\nlogging level=\"info\" fail_closed=#false\n{}\
-             runtime {{\n    filesystem {{{grants}}}\n}}\n\
+             runtime {{\n{process}    filesystem {{{grants}}}\n}}\n\
              server \"{}\" {{\n    server-defaults {{ {defaults} }}\n{server}}}\n",
             kdl_path(&example),
             common::sandbox_waiver_node(""),
@@ -2909,6 +2931,7 @@ mod split {
         )
     }
 
+    #[cfg(not(windows))]
     struct Call<'a> {
         tool: &'a str,
         args: String,
@@ -2916,6 +2939,7 @@ mod split {
         says: Option<&'a str>,
     }
 
+    #[cfg(not(windows))]
     async fn run(
         spec: &ServerSpec,
         policy: &Path,
@@ -2954,6 +2978,7 @@ mod split {
         }
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn filesystem() {
         let _stage_lock = STAGE_LOCK.lock().await;
@@ -3030,8 +3055,8 @@ mod split {
     }
 
     /// The server follows a redirect without asking anyone, so only what limits
-    /// its process can notice where it leads: on macOS the proxy, and on Linux
-    /// the system, which knows ports but no hosts.
+    /// its process can notice where it leads: the proxy, and on Linux the
+    /// system, which knows ports but no hosts.
     #[tokio::test]
     async fn fetch() {
         let _stage_lock = STAGE_LOCK.lock().await;
@@ -3044,7 +3069,8 @@ mod split {
             return;
         };
         let [open, closed] = [(); 2].map(|()| LocalHttp::start(&ip).port);
-        let host = if cfg!(target_os = "macos") { &ip } else { "*" };
+        let proxied = !cfg!(target_os = "linux");
+        let host = if proxied { &ip } else { "*" };
         let tools = [(
             "fetch",
             format!(r#"network {{ allow host="{host}" port={open}; }}"#),
@@ -3059,18 +3085,14 @@ mod split {
         );
         let led_away = url(&format!("to/{closed}"));
         let answer = session.call("fetch", &led_away).await.expect("an answer");
-        let reason = if cfg!(target_os = "macos") {
-            "403"
-        } else {
-            "Failed to fetch"
-        };
+        let reason = if proxied { "403" } else { "Failed to fetch" };
         assert!(
             is_error_result(&answer) && answer.contains(reason),
             "{answer}"
         );
         let audit = session.finish_audit(&audit).await;
         assert!(audit_denied_line(&audit).is_none(), "{audit}");
-        if cfg!(target_os = "linux") {
+        if !proxied {
             return;
         }
         for (event, port) in [
@@ -3090,6 +3112,7 @@ mod split {
         }
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn memory() {
         let _stage_lock = STAGE_LOCK.lock().await;
@@ -3150,6 +3173,7 @@ mod split {
     }
 
     /// Its tools need nothing, so one process is enough.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn time() {
         let _stage_lock = STAGE_LOCK.lock().await;
@@ -3170,6 +3194,7 @@ mod split {
         assert!(!audit.contains("worker.started"), "{audit}");
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn git() {
         let _stage_lock = STAGE_LOCK.lock().await;

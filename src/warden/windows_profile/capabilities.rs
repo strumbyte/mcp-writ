@@ -1,6 +1,8 @@
 //! Capability SIDs and LPAC policy detection.
 
 use super::*;
+use crate::execution::TargetOs;
+use crate::policy::isolation::network;
 
 /// SE_GROUP_ENABLED attribute for SID_AND_ATTRIBUTES.
 pub(super) const SE_GROUP_ENABLED: u32 = 0x0000_0004;
@@ -81,6 +83,10 @@ pub(super) fn lookup_capability(name: &str) -> Option<WELL_KNOWN_SID_TYPE> {
 /// Determine which capabilities a policy requires.
 pub(in crate::warden) fn capabilities_for_policy(policy: &Policy) -> Vec<&'static str> {
     let mut caps = Vec::new();
+    // With one it could go around its proxy.
+    if network::proxied(policy, TargetOs::Windows) {
+        return caps;
+    }
 
     // Fine-grained host allowlists are not enforceable by AppContainer.
     // Validation rejects that combination on Windows; do not grant Internet

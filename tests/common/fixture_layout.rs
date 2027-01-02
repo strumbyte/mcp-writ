@@ -209,6 +209,17 @@ pub fn host_defaults_kdl(argv0: &str) -> String {
         }
     }
 
+    // An AppContainer needs an entry for each file of a range, so a range
+    // inside another one costs its files twice.
+    #[cfg(windows)]
+    {
+        let all = read_dirs.clone();
+        read_dirs.retain(|dir| {
+            !all.iter()
+                .any(|outer| outer != dir && dir.starts_with(outer))
+        });
+    }
+
     let f = |p: &Path| p.to_string_lossy().replace('\\', "/");
     let mut out = String::from("defaults {\n    filesystem {\n");
     for dir in &read_dirs {

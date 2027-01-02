@@ -14,7 +14,11 @@ use windows::Win32::Globalization::{
 
 use super::SpawnOptions;
 
-pub(super) fn encode_windows_env_block(opts: &SpawnOptions) -> Vec<u16> {
+/// The variables that `opts` lets through, with `changes`.
+pub(super) fn encode_windows_env_block(
+    opts: &SpawnOptions,
+    changes: &super::env::EnvChanges,
+) -> Vec<u16> {
     // Inherit mode yields no explicit pairs — but `lpEnvironment = NULL`
     // would hand the child the launcher's *entire* environment, guard
     // contract/downgrade names included (`std::process::Command`
@@ -27,6 +31,7 @@ pub(super) fn encode_windows_env_block(opts: &SpawnOptions) -> Vec<u16> {
             .filter(|(k, _)| !super::env::is_guard_env_var(k))
             .collect()
     });
+    super::env::change_env(&mut pairs, changes);
     encode_env_pairs(&mut pairs)
 }
 
@@ -102,7 +107,7 @@ mod tests {
             tmpdir: Some(tmp),
             ..Default::default()
         };
-        let block = encode_windows_env_block(&opts);
+        let block = encode_windows_env_block(&opts, &Vec::new());
         let keys = decode_env_block_keys(&block);
         use std::cmp::Ordering;
         for pair in keys.windows(2) {

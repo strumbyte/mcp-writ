@@ -5,10 +5,14 @@ use std::sync::Arc;
 
 use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, ProcessGrant};
 use crate::error::{SandboxStage, WardenError};
+use crate::execution::TargetOs;
 use crate::policy::Policy;
+use crate::policy::isolation::network::{is_local_port, proxied};
 use crate::policy::validator::DenyNames;
+use crate::warden::EgressLaunchCtx;
 
 use super::super::SpawnOptions;
+use super::super::connect_proxy::{self, ConnectProxyRuntime};
 use super::super::windows_profile::{RecordGap, SharedGrants};
 use super::super::worker_files::WorkerFiles;
 use super::grants::{
@@ -233,6 +237,26 @@ pub(in crate::warden) struct Session {
     /// It is filled on failed launches too: their grants stay in place until
     /// the cleanup owner has revoked them.
     pub(in crate::warden) record_gap: RecordGap,
+    /// What the CONNECT proxy needs, for a launch that has one.
+    pub(in crate::warden) egress: Option<EgressLaunchCtx>,
+    /// Handed out: the proxy of a process that was started behind one.
+    pub(in crate::warden) connect_proxy: Option<ConnectProxyRuntime>,
+}
+
+/// Starts the proxy that only processes of `sandbox` reach, and notes what the
+/// process has to know about it.
+fn start_proxy(
+    policy: &Policy,
+    egress: EgressLaunchCtx,
+    sandbox: &mut AppContainerSandbox,
+) -> Result<ConnectProxyRuntime, WardenError> {
+    let listeners = sandbox.listen_for_proxy()?;
+    let (endpoint, proxy) =
+        connect_proxy::start(policy, egress, listeners, connect_proxy::Way::Everywhere)?;
+    let rules = policy.network.outbound.egress_rules();
+    let names_a_port = rules.iter().any(|r| r.allow && is_local_port(r));
+    sandbox.proxy_env = connect_proxy::worker_proxy_env(&endpoint, !names_a_port);
+    Ok(proxy)
 }
 
 /// [`spawn_sandboxed`] as a part of `session`.
@@ -253,6 +277,17 @@ pub(in crate::warden) fn spawn_sandboxed_in(
             source: WardenError::sandbox_setup(SandboxStage::Policy, reason),
         });
     }
+    let egress = proxied(policy, TargetOs::Windows)
+        .then(|| {
+            session.egress.take().ok_or_else(|| WinSpawnError {
+                stage: WinStage::PolicyCheck,
+                source: WardenError::sandbox_setup(
+                    SandboxStage::Policy,
+                    "destinations can be limited on Windows only for a server that 'run' starts",
+                ),
+            })
+        })
+        .transpose()?;
 
     let pins =
         crate::policy::grant_binding::windows::LaunchPins::acquire(policy).map_err(|reason| {
@@ -674,10 +709,22 @@ pub(in crate::warden) fn spawn_sandboxed_in(
         return Err(err);
     }
 
+    sandbox.behind_proxy = egress.is_some();
+    let proxy = egress
+        .map(|egress| start_proxy(policy, egress, &mut sandbox))
+        .transpose()
+        .map_err(|source| WinSpawnError {
+            stage: WinStage::Proxy,
+            source,
+        })?;
+
     // Spawn the sandboxed process. A spawn error carries its pipeline
     // stage; `AppContainerSandbox::drop` still restores the granted DACLs
     // and deletes the profile on the way out.
     let spawned = sandbox.spawn(program, command, args, opts);
+    if spawned.is_ok() {
+        session.connect_proxy = proxy;
+    }
     // AppContainer grants live on the pinned ACL objects. Once applied,
     // the launch-time name reservations must not prevent ordinary renames.
     sandbox.launch_pins = Default::default();

@@ -402,7 +402,6 @@ async fn two_processes_share_the_guest_namespace() {
 async fn natural_exit(child: &mut RunningChild) -> std::process::ExitStatus {
     match child.wait_for_natural_exit().await {
         NaturalExit::Exited(status) => status.expect("natural exit status"),
-        #[cfg(unix)]
         NaturalExit::SupervisionLost(detail) => {
             panic!("unexpected supervision loss: {detail}")
         }
@@ -422,7 +421,9 @@ async fn the_end_of_the_connect_proxy_is_a_loss_only_while_the_process_runs() {
             policy_ctx: None,
         };
         let policy = crate::policy::Policy::default();
-        crate::warden::connect_proxy::start(&policy, ctx).unwrap().1
+        use crate::warden::connect_proxy::{Way, listen_here, start};
+        let listeners = vec![listen_here().unwrap()];
+        start(&policy, ctx, listeners, Way::Outward).unwrap().1
     };
     let warden = crate::warden::Warden::new(crate::policy::Policy::default());
     let start = |script: &str| {

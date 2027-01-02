@@ -623,11 +623,11 @@ How narrow the limit can be depends on the mechanism:
 | Linux native | TCP ports only (`allow host="*" port=443`), with no `deny` beside them | refused |
 | Linux container, `run-image` | host names, IP addresses, CIDR ranges and ports, TCP and UDP (see below) | refused |
 | macOS | host names, IP addresses, CIDR ranges and ports, TCP only (see below) | only with every destination allowed and no `deny` |
-| Windows AppContainer | none: every destination or nothing | only with every destination allowed and no `deny` |
+| Windows AppContainer | host names, IP addresses, CIDR ranges and ports, TCP only (see below) | only with every destination allowed and no `deny` |
 | Windows PSEC | IPv4 addresses, on every TCP port | refused |
 
 - If one worker cannot have its rules, none is started, and the message names the worker and what to write instead. `plan` gives the same reason, and `mechanisms` in its `worker_plan` gives one for each of the four mechanisms.
-- Where destinations cannot be limited, write `allow host="*"` on the one tool that needs the network. AppContainer also needs `inbound allow=#true` on that tool. The destination is then not limited, but the other workers still cannot connect.
+- Where a mechanism cannot limit the kind of destination you need, write `allow host="*"` on the one tool that needs the network. The destination is then not limited, but the other workers still cannot connect.
 - Linux and PSEC refuse `inbound allow=#true`. Use `when environment="…"` to write it for other systems only.
 - In a Linux container, `mcp-secure-runner` makes the calls. The kernel reports each `connect` and each UDP message of a worker with limited destinations to the runner, which judges the destination and makes the call itself. Programs need nothing for this. Where TCP ports of `host="*"` are the only limit, Landlock keeps them without the runner.
   - The container needs `--cap-add SYS_PTRACE`. `run-image` adds it with Docker and Podman when the policy needs it, and no worker keeps it. Add it yourself if you start the image in another way. Without it, the runner refuses to start the server and says so.
@@ -648,6 +648,14 @@ How narrow the limit can be depends on the mechanism:
   - Node.js sends a `fetch` of `http://[::1]:8080` to the proxy, which refuses it. Write `localhost` or `127.0.0.1` in the URL.
   - A private address (such as `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`) can be reached only if the policy names it or its range, as in `allow cidr="192.168.1.0/24"`. An `allow` for a host name or `*` does not open it, not even if the name leads there. Link-local addresses are never reached.
   - A worker with `allow host="*"` and a `deny` uses the proxy too, with the same limits. It cannot reach the loopback addresses of this machine, not even at a port that the policy names, nor private addresses, not even named ones. To name some, limit the ports: `allow host="*" port=443` beside `allow cidr="192.168.1.0/24"`.
+- With AppContainer on Windows, mcp-writ runs such a proxy too, for each worker that may connect, unless it may both reach every destination and accept connections. The AppContainer of the worker gets no network permission at all, so the worker can neither connect by itself nor reach the proxy of another worker. This needs no administrator rights. It has been tested on one Windows 11 machine (build 26300). It has limits:
+  - Only programs that follow the proxy settings in the environment (`HTTPS_PROXY` and the like) can connect, such as `fetch` and `http` of Node.js (22.21, or 24.5 and later), `httpx` in Python, curl and Go. The connections of all others fail.
+  - It carries only TCP, for `https://` and plain `http://` alike. UDP does not work, and an `allow` with `proto="udp"` or `proto="any"` is refused at launch. `allow host="*"` opens TCP only too, and mcp-writ warns about that when it loads the policy.
+  - The proxy looks up host names. The worker itself cannot.
+  - This machine can be reached only at a port that the policy names, as in `allow host="localhost" port=8080`, and through the proxy. Unlike on macOS, a `deny` for `127.0.0.1` or the like may stand beside it, and closes that address.
+  - The standard HTTP client of Go uses no proxy for `localhost`, `127.0.0.1` and `[::1]`, so it cannot reach this machine even at a port that is allowed. If you can change the program, set `Proxy` of its `http.Transport` to `http.ProxyURL` with the value of `HTTP_PROXY`.
+  - Private addresses work as on macOS: only an address or a range that the policy names is open. `allow host="*"` with neither a `deny` nor a port opens private addresses too, but no port of this machine, not even one that is named beside it. Link-local addresses are never reached.
+  - With `MCP_WRIT_WINDOWS_LPAC=1`, programs cannot use sockets, so the launch is refused.
 - Tools put together by `"shared"` or by the same `worker` name can all reach what one of them may.
 - With PSEC, a worker that may reach any address can also send DNS queries, whatever its destinations are.
 
@@ -678,7 +686,7 @@ The OS then refuses to open the denied places. Their names can remain visible. A
 - **With PSEC, a file that a `deny` names cannot be replaced by another while the server runs.** An editor that saves by renaming a temporary file fails to save it.
 - **On Windows, a tool that writes but may only read may never answer.** The write is refused, but some servers keep retrying (`git_reset` of git, `create_relations` of memory), and other tools in the same process wait too. Do not allow a tool that should not be used.
 
-The load refuses what no worker layout can keep: a tool's `deny` that overlaps an `allow` of `runtime` or of another tool while a tool in the same worker does not declare that `deny`, a `deny` with `**` inside a longer name (`**.pem`; write `**/*.pem`) or `..` after a wildcard, a `runtime` write over a path a tool only reads, `exec` over `write`, an `allow` wildcard other than a trailing `/**`, and mixing version 4 with older files through `extends`/`include`. It warns when a read-only argument can name a place its worker may write (`write-overlap`), when an allowed path does not exist (`missing-path`), and when a `deny` leaves an `allow` without any effect (`cancelled-allow`, in every version, with the file and line of both).
+The load refuses what no worker layout can keep: a tool's `deny` that overlaps an `allow` of `runtime` or of another tool while a tool in the same worker does not declare that `deny`, a `deny` with `**` inside a longer name (`**.pem`; write `**/*.pem`) or `..` after a wildcard, a `runtime` write over a path a tool only reads, `exec` over `write`, an `allow` wildcard other than a trailing `/**`, and mixing version 4 with older files through `extends`/`include`. It warns when a read-only argument can name a place its worker may write (`write-overlap`), when an allowed path does not exist (`missing-path`), when a worker with every destination allowed gets only TCP on Windows (`tcp-only`), and when a `deny` leaves an `allow` without any effect (`cancelled-allow`, in every version, with the file and line of both).
 
 Versions 1 to 3 know `*` and `**` only as whole names. There, `deny "/srv/*.pem"` names one file called `*.pem` and leaves every other one open. The load does not change this, but warns about it (`literal-wildcard`).
 

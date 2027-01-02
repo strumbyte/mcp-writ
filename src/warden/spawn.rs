@@ -684,6 +684,7 @@ impl Warden {
             let mut grants = Vec::new();
             let mut session = windows_sandbox::Session {
                 siblings: self.shared_grants.clone(),
+                egress: ns_ctx,
                 ..Default::default()
             };
             // Observations are taken from the spawn path alone: it owns
@@ -789,6 +790,7 @@ impl Warden {
                                     inner: RunningChildInner::Windows(std::sync::Arc::new(
                                         win_child,
                                     )),
+                                    connect_proxy: session.connect_proxy.take(),
                                 },
                             )
                         }
@@ -922,7 +924,10 @@ impl Warden {
                                  'run' starts",
                             )
                         })
-                        .and_then(|ctx| super::connect_proxy::start(&self.policy, ctx))
+                        .and_then(|ctx| {
+                            use super::connect_proxy::{Way, listen_here, start};
+                            start(&self.policy, ctx, vec![listen_here()?], Way::Outward)
+                        })
                         .map_err(|e| ("the CONNECT proxy could not be started", e))?;
                     let proxy_port = started.0.addr.port();
                     let library = &mut connect_proxy.insert(started).1.library;
@@ -1827,6 +1832,7 @@ impl Warden {
                                     inner: RunningChildInner::Windows(std::sync::Arc::new(
                                         win_child,
                                     )),
+                                    connect_proxy: None,
                                 },
                             )
                         }
@@ -2045,7 +2051,7 @@ impl Warden {
                                     inner: RunningChildInner::Tokio(Box::new(child)),
                                     #[cfg(target_os = "macos")]
                                     _tmpdir: None,
-                                    #[cfg(target_os = "macos")]
+                                    #[cfg(any(target_os = "macos", windows))]
                                     connect_proxy: None,
                                 },
                             )

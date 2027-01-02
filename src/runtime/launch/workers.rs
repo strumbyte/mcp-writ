@@ -314,7 +314,6 @@ impl LateWorkers {
         };
         // Its numbers move until the proxy is stopped, and stopping it is not
         // a loss of the proxy.
-        #[cfg(unix)]
         child.refresh_proxy_state();
         child.quiesce_proxy().await;
         self.slot(worker, |slot| {
@@ -328,7 +327,6 @@ impl LateWorkers {
                 None,
             ),
             Some(NaturalExit::Exited(Err(e))) => (None, Some(format!("wait failed: {e}"))),
-            #[cfg(unix)]
             Some(NaturalExit::SupervisionLost(reason)) => (None, Some(reason.to_string())),
             None => (None, Some("stopped with the session".to_string())),
         };

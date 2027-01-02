@@ -22,7 +22,7 @@
 // The rule holds for the `url` of the call and for every connection of the
 // process, also where the server follows a redirect. Not every mechanism can
 // limit a process to host names: Linux needs `--linux-mechanism namespaced` or
-// `auto`, macOS can, and Windows cannot. See the table under
+// `auto`, macOS can, and so can Windows, unless with PSEC. See the table under
 // "policy version=4" in docs/policy-authoring.md. Where it cannot, mcp-writ
 // does not start the server, and `plan` names what to write instead.
 //

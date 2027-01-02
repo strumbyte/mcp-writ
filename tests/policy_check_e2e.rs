@@ -1767,12 +1767,17 @@ server "s" { tool "a" {} }
 }
 
 #[tokio::test]
-async fn appcontainer_refuses_a_destination_it_cannot_leave_out() {
+async fn appcontainer_leaves_destinations_out_only_without_listening() {
     for (network, refused) in [
-        (r#"allow host="*"; deny host="evil.example.com""#, true),
-        (r#"allow host="*"; deny cidr="10.0.0.0/8""#, true),
+        // A proxy judges each connection.
+        (r#"allow host="*"; deny host="evil.example.com""#, false),
+        (r#"allow host="*"; deny cidr="10.0.0.0/8""#, false),
         // Nothing can be reached, so there is nothing to leave out.
         (r#"deny host="evil.example.com""#, false),
+        (
+            r#"allow host="*"; deny host="evil.example.com"; inbound allow=#true"#,
+            true,
+        ),
     ] {
         let dir = TempDir::new().unwrap();
         let policy = dir.path().join("policy.kdl");
@@ -1789,7 +1794,7 @@ async fn appcontainer_refuses_a_destination_it_cannot_leave_out() {
             .unwrap();
         let refusals = member(appcontainer, "refusals").as_raw_str();
         assert_eq!(
-            refusals.contains("cannot be kept from single destinations"),
+            refusals.contains("and no 'deny'"),
             refused,
             "{network}: {refusals}"
         );

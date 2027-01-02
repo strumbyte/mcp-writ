@@ -11,7 +11,8 @@
 //!   `ALL_APPLICATION_PACKAGES` ACEs stay readable regardless of the
 //!   grant list, and `fs.denied_paths` entries are unenforceable
 //!   (launches carrying them refuse; see `unenforceable_deny`)
-//! - Network uses coarse capability SIDs (internetClient, etc.)
+//! - Network uses coarse capability SIDs (internetClient, etc.), or, for a
+//!   version 4 worker with limited destinations, none and the CONNECT proxy
 //! - Loopback (localhost) is blocked by default — important for MCP servers
 //!
 //! `MCP_WRIT_WINDOWS_LPAC=1` switches to LPAC (Less Privileged AppContainer),
@@ -39,6 +40,7 @@ use std::path::PathBuf;
 
 use crate::error::WardenError;
 use crate::execution::TargetOs;
+use crate::policy::isolation::network::proxied;
 use crate::policy::validator::covers_or_same_for;
 use crate::policy::{Policy, TransportType};
 
@@ -90,6 +92,8 @@ pub(super) enum WinStage {
     /// (for HTTP transport) the loopback exemption launch. Per-path
     /// DACL writes are best-effort inside this stage.
     Grants,
+    /// The CONNECT proxy of the worker listens where only it can connect.
+    Proxy,
     /// Stdio pipes, handle inheritance, and the proc-thread attribute
     /// list (security capabilities, LPAC opt-out, handle list).
     ProcessSetup,
@@ -118,6 +122,7 @@ impl WinStage {
             Self::EnvironmentCreate => "environment-create",
             Self::Profile => "profile-creation",
             Self::Grants => "grant-application",
+            Self::Proxy => "connect-proxy",
             Self::ProcessSetup => "process-setup",
             Self::CreateProcess => "create-process",
             Self::JobSetup => "job-setup",
@@ -246,7 +251,16 @@ pub(crate) fn appcontainer_policy_refusal(policy: &Policy) -> Option<String> {
              or --windows-mechanism psec"
         ));
     }
-    if !policy.network.outbound.deny_all_others && !policy.network.inbound.allow_listen {
+    let proxied = proxied(policy, TargetOs::Windows);
+    if proxied && lpac_enabled() {
+        return Some(
+            "the destinations of a worker cannot be limited with LPAC \
+             (MCP_WRIT_WINDOWS_LPAC=1), where programs cannot use sockets; leave it unset"
+                .to_string(),
+        );
+    }
+    if !proxied && !policy.network.outbound.deny_all_others && !policy.network.inbound.allow_listen
+    {
         return Some(
             "Windows AppContainer cannot express unrestricted outbound egress with inbound.allow_listen=false: privateNetworkClientServer is bidirectional, no client-only private-network capability exists, and this backend installs no independent ingress deny filter; use deny-all egress, allow inbound explicitly, or select another isolation mechanism".to_string(),
         );

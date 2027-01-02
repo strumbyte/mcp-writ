@@ -39,7 +39,6 @@ pub(crate) struct NamespacedRuntime {
 }
 
 /// Why a process is stopped whose egress proxy, or supervisor, ended before it.
-#[cfg(unix)]
 pub(crate) const EGRESS_PROXY_LOST: &str =
     "egress proxy task ended while the workload was still running (fail-closed)";
 
@@ -47,7 +46,7 @@ pub(crate) const EGRESS_PROXY_LOST: &str =
 /// audit sink + correlation the proxy/DNS gate share with the session's own
 /// records, and the resolved DNS upstream. Platform-neutral so `Warden`'s
 /// spawn signatures need no `cfg`ed parameter; it is populated for a
-/// namespaced launch on Linux, and on macOS for a process behind the CONNECT
+/// namespaced launch on Linux, and elsewhere for a process behind the CONNECT
 /// proxy.
 pub struct EgressLaunchCtx {
     /// The launch's correlation id — the proxy's `network_*` and the
@@ -155,9 +154,9 @@ pub struct RunningChild {
         Option<super::super::guest_pid_namespace::GuestPidNamespace>,
     #[cfg(target_os = "macos")]
     pub(in crate::warden) _tmpdir: Option<macos_sandbox::PrivateTmpDir>,
-    /// macOS only: the process can reach the network only through it. It
-    /// stays after it was stopped, for its numbers.
-    #[cfg(target_os = "macos")]
+    /// The process can reach the network only through it. It stays after it
+    /// was stopped, for its numbers.
+    #[cfg(any(target_os = "macos", windows))]
     pub(in crate::warden) connect_proxy: Option<super::super::connect_proxy::ConnectProxyRuntime>,
 }
 
@@ -175,7 +174,6 @@ pub enum NaturalExit {
     Exited(std::io::Result<std::process::ExitStatus>),
     /// A hard supervision dependency ended while the workload was
     /// still alive — the string names the channel for the report.
-    #[cfg(unix)]
     SupervisionLost(&'static str),
 }
 
@@ -490,7 +488,7 @@ impl RunningChild {
                 mechanism.destinations = Some(supervisor.session());
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             self.refresh_proxy_state();
             if let Some(proxy) = &self.connect_proxy
@@ -499,24 +497,23 @@ impl RunningChild {
                 mechanism.connect_proxy = Some(proxy.session());
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let _ = plan;
     }
 
     /// Whether the egress proxy ended while the process was still running.
-    #[cfg(unix)]
     pub(crate) fn egress_proxy_lost(&mut self) -> bool {
         #[cfg(target_os = "linux")]
         return self
             .namespaced_report_source()
             .is_some_and(|source| source.proxy_lost.load(std::sync::atomic::Ordering::Relaxed))
             || self.destinations.as_ref().is_some_and(|d| d.is_lost());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             self.refresh_proxy_state();
             self.connect_proxy.as_ref().is_some_and(|p| p.is_lost())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         false
     }
 
@@ -559,13 +556,12 @@ impl RunningChild {
         }
     }
 
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn refresh_proxy_state(&mut self) {
-        #[cfg(target_os = "macos")]
-        if let Some(proxy) = &self.connect_proxy
-            && proxy.has_ended()
-            && !self.reaped
-            && matches!(self.exited_unreaped(), Ok(false))
+        #[cfg(any(target_os = "macos", windows))]
+        if self.connect_proxy.as_ref().is_some_and(|p| p.has_ended())
+            && matches!(self.leader_has_exited(), Ok(false))
+            && let Some(proxy) = &self.connect_proxy
         {
             proxy.mark_lost();
         }
@@ -696,11 +692,8 @@ impl RunningChild {
         // still be mid-commit when the audit sink's teardown runs.
         // A proxy that ended before this is a loss, and no longer
         // recognizable as one after it.
-        #[cfg(unix)]
-        {
-            self.refresh_proxy_state();
-            self.quiesce_proxy().await;
-        }
+        self.refresh_proxy_state();
+        self.quiesce_proxy().await;
         #[cfg(target_os = "linux")]
         if let Some(lifetime) = &self.namespaced_lifetime_boundary {
             lifetime.terminate();
@@ -1024,10 +1017,27 @@ impl RunningChild {
             #[cfg(target_os = "windows")]
             RunningChildInner::Windows(child) => {
                 let c = child.clone();
-                let exited = tokio::task::spawn_blocking(
+                let mut exited = tokio::task::spawn_blocking(
                     super::super::cleanup_executor::owned_work(move || c.wait()),
-                )
-                .await
+                );
+                let mut first = None;
+                if let Some(proxy) = &self.connect_proxy {
+                    tokio::select! {
+                        biased;
+                        status = &mut exited => first = Some(status),
+                        () = proxy.ended() => {
+                            // With the process gone, the end of its proxy is no loss.
+                            if !matches!(child.try_wait(), Ok(Some(_))) {
+                                proxy.mark_lost();
+                                return NaturalExit::SupervisionLost(EGRESS_PROXY_LOST);
+                            }
+                        }
+                    }
+                }
+                let exited = match first {
+                    Some(status) => status,
+                    None => exited.await,
+                }
                 .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
                 match exited {
                     Ok(status) => {
@@ -1078,7 +1088,7 @@ impl RunningChild {
                 supervisor.stop().await;
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(proxy) = self.connect_proxy.as_mut() {
             proxy.stop().await;
         }

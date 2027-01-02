@@ -460,7 +460,7 @@ pub struct NamespacedSession {
     pub stats: Option<NamespacedProxyStats>,
 }
 
-/// What the CONNECT proxy of one macOS process counted.
+/// What the CONNECT proxy of one process counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConnectProxyStats {
     pub accepted: u64,
@@ -510,11 +510,11 @@ pub struct DestinationSession {
 }
 
 /// The mechanism-selection record for a native Linux launch, for a process
-/// whose destinations are limited in a container, or for a macOS process
-/// behind the CONNECT proxy — what was requested, what was
-/// picked (or refused), and the evidence behind both. Attached to the enforcement plan as its `mechanism`
-/// member so `plan`, `--report`, and the JSONL enforcement digest all
-/// read the same facts.
+/// whose destinations are limited in a container, or for a process
+/// behind the CONNECT proxy on macOS or Windows — what was requested, what was
+/// picked (or refused), and the evidence behind both. Attached to the
+/// enforcement plan as its `mechanism` member so `plan`, `--report`, and the
+/// JSONL enforcement digest all read the same facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MechanismSelection {
     /// Requested mode: `auto` | `namespaced` | `native`.
@@ -544,7 +544,7 @@ pub struct MechanismSelection {
     /// Session facts a namespaced launch recorded (`sandbox_applied`,
     /// proxy counters) — `Some` only on the namespaced route.
     pub namespaced: Option<NamespacedSession>,
-    /// Only with the CONNECT proxy of macOS, once the process has ended.
+    /// Only with the CONNECT proxy of macOS or Windows, once the process has ended.
     pub connect_proxy: Option<ConnectProxySession>,
     /// The same of a process whose destinations are limited in a container.
     pub destinations: Option<DestinationSession>,

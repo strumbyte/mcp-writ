@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, ProcessGrant};
 use crate::execution::TargetOs;
+use crate::policy::isolation::network::proxied;
 use crate::policy::validator::DenyNames;
 use crate::policy::{Policy, TransportType};
 
@@ -329,12 +330,25 @@ fn grant_intents_detailed(
         );
     }
 
-    // Per-destination outbound entries are kept visible: AppContainer
+    // Per-destination outbound entries are kept visible. The CONNECT proxy
+    // keeps those of a version 4 worker; otherwise AppContainer
     // capabilities are all-or-none and cannot pin a destination, so the
     // entry is applied nowhere — it is enforced at the RPC layer only.
     // (A `deny_all_others` + nonempty `allowed` policy is rejected at
     // load for a Windows target; surviving entries here come from an
     // unrestricted-outbound policy.)
+    let (by_host, by_range) = if proxied(policy, TargetOs::Windows) {
+        // Like the capability-less token, judged by what runs outside.
+        let by = "the CONNECT proxy of this process judges every connection against this rule";
+        (by, by)
+    } else {
+        (
+            "AppContainer cannot express per-destination rules — this \
+             entry is enforced at the RPC layer only",
+            "AppContainer cannot express per-destination rules — this \
+             IP-layer entry is enforced at the RPC layer only",
+        )
+    };
     for dest in &policy.network.outbound.allowed {
         push(
             GrantSubject::Rule {
@@ -343,11 +357,7 @@ fn grant_intents_detailed(
             },
             GrantOrigin::Policy,
             ControlState::Skipped,
-            Some(
-                "AppContainer cannot express per-destination rules — this \
-                 entry is enforced at the RPC layer only"
-                    .to_string(),
-            ),
+            Some(by_host.to_string()),
             None,
         );
     }
@@ -359,11 +369,7 @@ fn grant_intents_detailed(
             },
             GrantOrigin::Policy,
             ControlState::Skipped,
-            Some(
-                "AppContainer cannot express per-destination rules — this \
-                 IP-layer entry is enforced at the RPC layer only"
-                    .to_string(),
-            ),
+            Some(by_range.to_string()),
             None,
         );
     }

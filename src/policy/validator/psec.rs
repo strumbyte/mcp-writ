@@ -150,6 +150,14 @@ pub(super) fn validate_target_network_enforcement(
     {
         return Ok(());
     }
+    // An AppContainer limits the destinations of a version 4 worker through
+    // the CONNECT proxy. What that cannot keep, `isolation::network` names.
+    if policy.uses_isolation()
+        && target.effective_windows_mechanism()
+            == Some(crate::execution::WindowsNativeMechanism::AppContainer)
+    {
+        return Ok(());
+    }
     // A PSEC security environment *can* pin egress destinations — the
     // measured v1.0 contract accepts IPv4 subnet rules under a deny-all
     // default. Only literal IPv4 entries are expressible; every other
@@ -327,7 +335,7 @@ pub(super) fn validate_target_network_enforcement(
             overlaps.join(", ")
         )));
     }
-    // AppContainer has no per-destination enforcement at all. Bare
+    // AppContainer itself has no per-destination enforcement at all. Bare
     // IPv4 destinations can move to PSEC; name rules cannot move to any
     // native mechanism — the guidance names the routes that work.
     let name_guidance = if policy

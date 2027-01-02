@@ -3,6 +3,7 @@
 mod discovery;
 mod intents;
 mod launch;
+mod proxy;
 mod siblings;
 mod worker;
 

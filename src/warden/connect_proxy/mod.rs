@@ -1,7 +1,8 @@
 //! The loopback CONNECT proxy, the only way out for a process whose
 //! destinations are limited, on a system that cannot limit them itself.
 //! What keeps the process from going around it is the matter of each
-//! system: on macOS the `sandbox-exec` profile (`macos_proxy`).
+//! system: on macOS the `sandbox-exec` profile (`macos_proxy`), on Windows an
+//! AppContainer without network capabilities (`windows_listener`).
 //!
 //! The `CONNECT host:port` authority carries the intended destination:
 //! name rules apply to the authority string, IP rules to the literal or
@@ -10,14 +11,20 @@
 //!
 //! `CONNECT` to loopback, unspecified, link-local, or multicast addresses is
 //! refused regardless of policy: the proxy runs on the host network, where
-//! those addresses name services of the host (SSRF guard).
+//! those addresses name services of the host (SSRF guard). Only on Windows,
+//! where the process cannot go there by itself, the proxy connects to the
+//! ports of this machine that a rule names.
 
 mod proxy;
 mod runtime;
 
 pub(crate) use crate::policy::host::is_protected_dest;
 pub(crate) use proxy::{ConnectProxy, ConnectProxyConfig, ProxyStats};
-pub(crate) use runtime::{ConnectProxyRuntime, apply_proxy_env, apply_worker_proxy_env, start};
+#[cfg(windows)]
+pub(crate) use runtime::worker_proxy_env;
+pub(crate) use runtime::{
+    ConnectProxyRuntime, Way, apply_proxy_env, apply_worker_proxy_env, listen_here, start,
+};
 
 use std::net::SocketAddr;
 

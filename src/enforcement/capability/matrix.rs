@@ -656,6 +656,74 @@ pub const MACOS_CONNECT_PROXY: MechanismCapability = MechanismCapability {
     ],
 };
 
+/// Windows: an AppContainer without network capabilities + CONNECT proxy
+/// destination control.
+pub const WINDOWS_CONNECT_PROXY: MechanismCapability = MechanismCapability {
+    id: "windows-connect-proxy",
+    os: "windows",
+    selected_by: "run (a version 4 process with limited destinations)",
+    status: "adopted",
+    auto_candidate: false,
+    controls: WINDOWS_APPCONTAINER.controls,
+    layers: [
+        LayerCapability {
+            layer: "name",
+            os: Some("connect-proxy"),
+            granularity: &["fqdn"],
+            transports: &["tcp"],
+            note: "CONNECT authority names evaluated by the proxy against \
+                   allow/deny host rules (deny wins, deny_all_others applies); \
+                   allowed names are resolved outside the sandbox and mint \
+                   fixed-cap grants into the IP layer under the covering rules' \
+                   proto/port qualifiers",
+        },
+        LayerCapability {
+            layer: "ip",
+            os: Some("connect-proxy + appcontainer without network capabilities"),
+            granularity: &["cidr", "literal-ip", "port"],
+            transports: &["tcp"],
+            note: "without network capabilities the process reaches only \
+                   listeners of its own package, such as the one the proxy \
+                   opened under the package's identity; the proxy enforces \
+                   cidr/IP-literal rules, ports of this machine, deny rules, \
+                   and minted grants per flow before dialing outward",
+        },
+    ],
+    transports: &["tcp"],
+    requires: &[
+        Requirement {
+            id: "appcontainer-api",
+            detail: "CreateAppContainerProfile, and CreateAppContainerToken to \
+                     listen under the identity of the package — in-box Windows \
+                     APIs",
+        },
+        Requirement {
+            id: "loopback-bind",
+            detail: "a TCP listener on 127.0.0.1 and, where there is IPv6, on \
+                     ::1 binds for the proxy",
+        },
+    ],
+    optional: &[],
+    deficiencies: &[
+        "TCP only — without network capabilities there is no UDP egress",
+        "a client that ignores the injected proxy env has no egress (fail-closed)",
+        "the proxy is trusted code in the launcher process — a launcher \
+         compromise voids the mechanism",
+        "minted name->IP grants use a fixed 5-minute cap — getaddrinfo exposes \
+         no TTL",
+    ],
+    select: "`run` picks it under AppContainer for each process of a version 4 \
+             policy that may connect anywhere, unless it may connect to every \
+             destination and accept connections too",
+    refuse: &[
+        "the proxy cannot listen, or the token of the suspended process has a \
+         network capability — refused; never silently substitutes the \
+         all-or-none path",
+        "LPAC (`MCP_WRIT_WINDOWS_LPAC=1`), where programs cannot use sockets — \
+         refused",
+    ],
+};
+
 /// Windows: AppContainer + Job Object + DACL grants — the `run` default.
 pub const WINDOWS_APPCONTAINER: MechanismCapability = MechanismCapability {
     id: "windows-appcontainer",
@@ -678,10 +746,11 @@ pub const WINDOWS_APPCONTAINER: MechanismCapability = MechanismCapability {
             granularity: &[],
             transports: &[],
             note: "AppContainer capabilities are all-or-none — host rules are \
-                   enforced by the Auditor's argument checks only; no \
-                   native-Windows name-layer enforcement exists, so name-based \
-                   egress needs a network broker in front of the sandbox or a \
-                   guest network (--isolation windows-sandbox, --engine wslc)",
+                   enforced by the Auditor's argument checks only; for a \
+                   version 4 policy `windows-connect-proxy` limits names, \
+                   otherwise that needs a network broker in front of the \
+                   sandbox or a guest network (--isolation windows-sandbox, \
+                   --engine wslc)",
         },
         LayerCapability {
             layer: "ip",
@@ -707,10 +776,10 @@ pub const WINDOWS_APPCONTAINER: MechanismCapability = MechanismCapability {
     ],
     optional: &[],
     deficiencies: &[
-        "no per-destination egress — network capabilities are all-or-none (the \
-         opt-in `--windows-mechanism psec` path expresses IPv4 destination rules)",
-        "no name-layer enforcement — a loopback broker cannot be reached under \
-         the capability model; use a guest network",
+        "no per-destination egress by itself — network capabilities are \
+         all-or-none (`windows-connect-proxy` adds name+IP destination \
+         enforcement for a version 4 policy; the opt-in \
+         `--windows-mechanism psec` path expresses IPv4 destination rules)",
         "no syscall allowlist mechanism on Windows",
         "ambient read access via ALL_APPLICATION_PACKAGES stays ambient — only \
          explicit ACL grants are enumerated",
@@ -718,8 +787,8 @@ pub const WINDOWS_APPCONTAINER: MechanismCapability = MechanismCapability {
     select: "the default native Windows mechanism — AppContainer profile + \
              capability SIDs + DACL grants + Job Object",
     refuse: &[
-        "deny-all plus a nonempty `allow` list — unexpressible as capabilities, \
-         rejected at load",
+        "deny-all plus a nonempty `allow` list before version 4 — \
+         unexpressible as capabilities, rejected at load",
         "profile or capability setup failure — the spawn fails",
     ],
 };
@@ -846,6 +915,7 @@ pub const MECHANISMS: &[MechanismCapability] = &[
     MACOS_SBPL,
     MACOS_CONNECT_PROXY,
     WINDOWS_APPCONTAINER,
+    WINDOWS_CONNECT_PROXY,
     WINDOWS_PSEC,
     GENERIC_NONE,
 ];
