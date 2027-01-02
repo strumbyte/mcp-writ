@@ -1112,6 +1112,13 @@ host-authenticated binary. `wrap-image` and `containerize` still record the
 embedded runner's marker in the image's `MCP_WRIT_RUNNER_CAPS` env as
 informational metadata; that env does not satisfy the requirement.
 
+A version 4 policy whose tools need several processes requires a runner with
+the `workers-1` capability, with or without `--report`. `run-image`,
+`wrap-image` and `containerize` refuse any other before they start or build
+anything. With `--report`, the workers in the guest's report and their events
+in its audit log must match the policy, each other, and the end of each
+worker.
+
 **Exit code:** the workload's own. An `exited` outcome propagates the
 container's exit status — a nonzero workload exit is reported as that code,
 not flattened to `1`, and a guest-side signal death surfaces through the
@@ -1292,7 +1299,8 @@ image OS, host-runner resolution (`runner.host` — a missing or invalid
 host-authenticated runner is `fail`; image-contained bytes never satisfy it),
 and host-scanned runner capability (`runner.caps` — without both
 `guest-report-1` and `guest-report-auth-1`, `--report` is unusable and the
-check is `warn`). The image's `MCP_WRIT_RUNNER_CAPS` env is diagnostic
+check is `warn`). A policy that needs several processes adds `runner.workers`
+as a `fail` when the runner lacks `workers-1`. The image's `MCP_WRIT_RUNNER_CAPS` env is diagnostic
 metadata only and is not consumed as runner authority. The audit-log check is
 `warn`, not `fail`: `logging.fail_closed` (the policy default) makes `run`
 require `--audit-log <path>`. For `run-image`, `--report` automatically
@@ -2784,8 +2792,8 @@ the flag's scope: that route already waived every other enforcement, so
 it runs best-effort and the report records it honestly (`partially-applied`
 when a cgroup armed, `skipped` when not). Pinned unsandboxed Linux
 launches always require a PID namespace: a host launch creates a private one
-for the workload, and a guest runner verifies the single-workload namespace it
-is PID 1 of. Without one the launch is refused before the workload executes.
+for the workload, and a guest runner verifies the namespace it is PID 1 of,
+which all processes of its server share. Without one the launch is refused before the workload executes.
 
 `require_lifetime_boundary=#false` is the explicit waiver that restores
 the accepted-residual posture: the Linux fallback becomes the

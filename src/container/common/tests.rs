@@ -381,6 +381,46 @@ fn test_build_context_copy_policy() {
 }
 
 #[test]
+fn a_policy_of_several_processes_needs_a_runner_for_them() {
+    if crate::testutil::run_in_isolated_test_process(
+        "container::common::tests::a_policy_of_several_processes_needs_a_runner_for_them",
+    ) {
+        return;
+    }
+    let Some(tmp) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
+        return;
+    };
+    let policy = tmp.path().join("test.kdl");
+    fs::write(
+        &policy,
+        r#"policy version=4
+server "s" {
+    workers "split" control="a"
+    tool "a" { filesystem { allow "/srv/a" } }
+    tool "b" { filesystem { allow "/srv/b" } }
+}
+"#,
+    )
+    .unwrap();
+    let target = crate::execution::ExecutionTarget::linux_container(None, None);
+    approve_policy_for_target(&policy, &target);
+    let ctx = BuildContext::new("workers").unwrap();
+    let copy = |caps: Option<&str>| {
+        let caps = caps.map(|cap| crate::guest_report::RunnerCaps {
+            version: "0.5.0".to_string(),
+            capabilities: vec![cap.to_string()],
+        });
+        ctx.copy_policy_for_server(&policy, None, &target, caps.as_ref())
+    };
+    for old in [None, Some("guest-report-1")] {
+        let err = copy(old).unwrap_err().to_string();
+        assert!(err.contains("workers-1"), "{err}");
+    }
+    copy(Some("workers-1")).unwrap();
+}
+
+#[test]
 fn test_build_context_copy_file() {
     let tmp = make_temp_dir("copy_file");
     let src_file = tmp.join("app.js");

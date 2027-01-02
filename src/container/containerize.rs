@@ -236,7 +236,12 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
     // 8. Create build context and populate it
     let ctx = BuildContext::new("containerize")?;
     ctx.copy_runner(&runner, layout.runner_context_name)?;
-    ctx.copy_policy_for_server(&policy_path, options.server.as_deref(), &guest_target)?;
+    ctx.copy_policy_for_server(
+        &policy_path,
+        options.server.as_deref(),
+        &guest_target,
+        runner.analysis.caps.as_ref(),
+    )?;
     for dll in &crt_dlls {
         let name = dll.file_name();
         if name.is_empty() {

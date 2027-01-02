@@ -506,7 +506,7 @@ pub(super) fn build_plan(
             "sandbox.require_lifetime_boundary (default on): supervised launches \
              refuse unless a kernel-enforced descendant-lifetime boundary is \
              established — on Linux a private cgroup v2, the namespaced launch \
-             route, or a verified single-workload guest PID namespace; on \
+             route, or the verified PID namespace of a guest that runs one server; on \
              Windows the mandatory job object; \
              platforms with no such mechanism refuse. `=#false` is the explicit \
              waiver, and unsandboxed launches (dry-run/skip) are outside the \

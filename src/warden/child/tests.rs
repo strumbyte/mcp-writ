@@ -172,6 +172,9 @@ async fn guest_pid1_collects_adopted_workers() {
             assert!(observed.upgrade().is_none());
             return;
         }
+        if case == "shared" {
+            return two_processes_share_the_guest_namespace().await;
+        }
         let mut existing = std::process::Command::new("true").spawn().unwrap();
         assert!(
             GuestPidNamespace::claim(None).is_err(),
@@ -308,6 +311,7 @@ async fn guest_pid1_collects_adopted_workers() {
         "expired",
         "pinned-dry-run",
         "required-cgroup-write",
+        "shared",
     ] {
         // A missing kill must fail well before the fixture's own sleep ends.
         // On timeout unshare's parent-death signal also tears down the trial.
@@ -332,6 +336,61 @@ async fn guest_pid1_collects_adopted_workers() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+/// Two processes of one server under PID 1. What the first leaves behind is
+/// not looked for while the second is there, whose exit status and helpers
+/// stay its own; the second then collects everything.
+#[cfg(target_os = "linux")]
+async fn two_processes_share_the_guest_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    // Each leaves a process of its own session, started without the tag by
+    // which the sweep would know it.
+    let start = |name: &str, then: &str| {
+        let file = dir.path().join(name);
+        let child = spawn_sh_with_cgroup(
+            &format!(
+                "env -i PATH=/usr/bin:/bin setsid sh -c 'echo $$ > \"$1\"; exec sleep 30' sh '{}' \
+                 </dev/null >/dev/null 2>&1 & while [ ! -s '{}' ]; do sleep 0.01; done; {then}",
+                file.display(),
+                file.display()
+            ),
+            false,
+        );
+        (child, file)
+    };
+    let left = |file: &std::path::Path| {
+        let pid = std::fs::read_to_string(file).unwrap();
+        std::path::Path::new(&format!("/proc/{}", pid.trim())).exists()
+    };
+    let slot = crate::warden::guest_pid_namespace::GuestNamespaceSlot::default();
+    assert!(slot.join(None).is_none(), "nothing to join yet");
+    let one = slot.claim(None).expect("kernel-verified guest PID 1");
+    let two = slot.join(None).expect("a second process of the server");
+    let (mut first, first_left) = start("one", "exit 23");
+    first.guest_pid_namespace = Some(one);
+    let (mut second, second_left) = start("two", "read never; exit 24");
+    second.guest_pid_namespace = Some(two);
+
+    assert_eq!(natural_exit(&mut first).await.code(), Some(23));
+    assert_eq!(
+        first.descendant_cleanup_state(),
+        DescendantCleanupState::ConfirmedEmpty,
+        "the other process answers for the rest"
+    );
+    while !second_left.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(second.try_wait().unwrap().is_none());
+    assert!(left(&first_left) && left(&second_left));
+
+    second.kill().await.unwrap();
+    assert!(!left(&first_left) && !left(&second_left));
+    first.finish_linux_descendants().await.unwrap();
+    assert!(
+        slot.join(None).is_none(),
+        "nothing starts in a collected namespace"
+    );
 }
 
 /// `wait_for_natural_exit` → the leader's own status; a supervision

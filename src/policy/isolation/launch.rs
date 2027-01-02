@@ -2,6 +2,7 @@
 
 use crate::error::PolicyError;
 use crate::execution::{ExecutionSubstrate, ExecutionTarget, TargetOs};
+use crate::guest_report::WorkerTools;
 use crate::policy::Policy;
 
 use super::plan::plan_policy;
@@ -75,11 +76,8 @@ pub(crate) fn processes(
 
 /// Why this build does not run the tools of one server in several processes
 /// on `target`. Each mechanism has more conditions, which depend on the
-/// machine.
+/// machine; in a container or virtual machine its runner looks at them.
 fn split_refusal(target: &ExecutionTarget) -> Option<&'static str> {
-    if target.substrate != ExecutionSubstrate::Native {
-        return Some("this build cannot run them apart inside a container or virtual machine yet");
-    }
     match target.workload_os {
         TargetOs::Linux | TargetOs::MacOs | TargetOs::Windows => None,
         TargetOs::Other(_) => Some("this build cannot run them apart on this system"),
@@ -128,12 +126,21 @@ pub fn check_guest_launch(policy: &Policy) -> Result<(), PolicyError> {
     if policy.uses_isolation() {
         refuse_tool_network(policy)?;
     }
-    if processes(policy, &ExecutionTarget::native())?.len() > 1 {
-        return Err(refusal(
-            "this runner cannot run the tools of one server in separate processes",
-        ));
-    }
-    Ok(())
+    check_launch(policy, &ExecutionTarget::native())
+}
+
+/// The workers a launch of `policy` on `target` reports, the control worker
+/// first. Empty up to version 3.
+pub fn workers(policy: &Policy, target: &ExecutionTarget) -> Result<Vec<WorkerTools>, PolicyError> {
+    let processes = processes(policy, target)?.into_iter();
+    Ok(processes
+        .filter_map(|process| {
+            Some(WorkerTools {
+                name: process.worker?,
+                tools: process.tools,
+            })
+        })
+        .collect())
 }
 
 /// For components that read the rules of older versions only.

@@ -549,7 +549,7 @@ To rewrite an existing policy, follow [Moving a policy to version 4](policy-v4-m
 
 Version 4 declares which tools may share a process (a *worker*). **This build starts a version 4 policy only when all of the following hold;** otherwise `run` and the container commands stop with an explanation, and `check` and `plan` still show the layout:
 
-- one worker is enough (every tool has the same permissions, or `workers "shared"` accepts the sum), or it runs without a container and the workers can be kept apart (below); and
+- one worker is enough (every tool has the same permissions, or `workers "shared"` accepts the sum), or the workers can be kept apart (below); and
 - the mechanism can enforce each tool's `network` rules (see the table below). In a container, a tool with a `network` `allow` or `inbound` is refused. What the whole server may reach goes into `runtime`.
 
 `dns-gate` and the proof-of-concept launchers accept versions 1–3 only. `generate-policy --self-test` accepts a version 4 draft: its Auditor probes use the draft as it is, and its Warden probe runs the server as one process, without separating the tools. On Linux, `defaults.syscalls` must include `execve`, as before. The example below needs two workers. On Linux it starts once `defaults` has the syscalls of your server.
@@ -603,7 +603,7 @@ With several workers, the client still sees one server. The control worker start
 - **On macOS, the separation has been confirmed on one Mac (macOS 27.3.1, arm64).** No other version has been tried. A worker cannot read the arguments and environment of other processes, nor copy a whole folder at once with `clonefile`; single files can be cloned.
 - **macOS does not keep programs in places allowed with `read` or `write` from being started.** It warns at launch. Without the permission for child processes, none can start as a new process.
 - **With PSEC, the separation has been confirmed on one Windows 11 machine (build 26300).** No other build has been tried.
-- **Containers refuse a policy that needs several workers.**
+- **In a container, `mcp-secure-runner` keeps the workers apart,** on the same conditions as Linux native: Landlock ABI 6 (Linux 6.12) in the kernel of the container. All processes of the server share the PID namespace of the container, and what a worker leaves running ends with the session at the latest. `run-image`, `wrap-image` and `containerize` refuse a runner that cannot do this (it lacks the `workers-1` capability). This has been tested with Docker on Linux, not with Windows containers, Kata, WSL containers, Apple `container` or Windows Sandbox.
 
 **Only the worker of a tool with a `network` `allow` can connect.** Here `fetch` reaches port 443 of `api.example.com`, and `read_file` reaches nothing:
 

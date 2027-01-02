@@ -695,6 +695,8 @@ async fn run_image_inner_with_engine(
             PolicyBindError::Bind(m) => format!("failed to bind policy to server: {m}"),
         }
     })?;
+    let workers = crate::policy::isolation::launch::workers(&bound, &guest_target)
+        .map_err(|e| e.to_string())?;
     rec.policy = bound.audit_context().ok();
     rec.tools = bound
         .tools
@@ -910,6 +912,16 @@ async fn run_image_inner_with_engine(
     // that cannot produce a guest report is refused before the container
     // launches.
     rec.stage = "check runner capability";
+    if let Some(detail) = guest_report::workers_refusal(runner_caps.as_ref(), workers.len()) {
+        rec.observe(
+            "launch.runner",
+            ControlState::Failed,
+            ObservationBasis::MechanismResult,
+            ControlPhase::Build,
+            Some(detail.clone()),
+        );
+        return Err(detail.into());
+    }
     let report_capable = runner_caps
         .as_ref()
         .map(|c| c.guest_report_capable())
@@ -1553,11 +1565,14 @@ async fn run_image_inner_with_engine(
                     .as_ref()
                     .expect("a mounted report channel always carries a guest audit evidence mount");
                 let audit_path = guest_audit_validation_path(report_dir, audit_dir);
-                match guest_audit::validate_guest_audit_report_file(
-                    &audit_path,
-                    &text,
-                    audit_evidence_scope,
-                ) {
+                let checked = guest_report::validate_workers(&text, &workers).and_then(|()| {
+                    guest_audit::validate_guest_audit_report_file(
+                        &audit_path,
+                        &text,
+                        audit_evidence_scope,
+                    )
+                });
+                match checked {
                     Ok(()) => {
                         rec.guest_state = GuestReportState::Received;
                         rec.guest_report_json = Some(text);

@@ -217,6 +217,8 @@ impl<'a> PreparedLaunch<'a> {
         #[cfg(windows)]
         let shared_grants = std::sync::Arc::new(crate::warden::SharedGrants::default());
         #[cfg(target_os = "linux")]
+        let guest_namespace = std::sync::Arc::default();
+        #[cfg(target_os = "linux")]
         let mut linux_refusal: Option<String> = None;
         #[allow(unused_mut)] // macOS learns it with the program
         let mut split_refusal: Option<String> = None;
@@ -241,6 +243,7 @@ impl<'a> PreparedLaunch<'a> {
                 #[cfg(target_os = "linux")]
                 {
                     warden.guest_entrypoint = matches!(component, super::Emitter::Guest);
+                    warden.guest_namespace = std::sync::Arc::clone(&guest_namespace);
                     warden.apart = apart;
                     let named = |reason: String| {
                         if apart {
@@ -465,16 +468,23 @@ impl<'a> PreparedLaunch<'a> {
             ));
         }
         if self.linux_mechanism.is_none() && self.sandbox_skip_reason.is_none() {
-            let mut dead =
-                crate::warden::select::dead_udp_allows_without_selection(self.warden.policy());
-            dead.extend(crate::warden::select::dead_fs_grants_without_selection(
-                self.warden.policy(),
-            ));
-            dead.extend(
-                crate::warden::select::dropped_landlock_controls_without_selection(
-                    self.warden.policy(),
-                ),
-            );
+            use crate::warden::select;
+            let wardens = std::iter::once(&self.warden);
+            let wardens = wardens.chain(self.workers.iter().map(|w| &w.warden));
+            let mut dead: Vec<String> = Vec::new();
+            for policy in wardens.map(Warden::policy) {
+                let found = [
+                    select::dead_udp_allows_without_selection(policy),
+                    select::dead_fs_grants_without_selection(policy),
+                    select::dropped_landlock_controls_without_selection(policy),
+                ];
+                for reason in found.into_iter().flatten() {
+                    // What the whole server may do is in each process.
+                    if !dead.contains(&reason) {
+                        dead.push(reason);
+                    }
+                }
+            }
             if !dead.is_empty() {
                 let reason = dead.join("; ");
                 let detail = format!("linux egress policy refused: {reason}");
