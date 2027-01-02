@@ -59,6 +59,17 @@ struct EnforcementFacts {
     mechanism: Option<MechanismFacts>,
 }
 
+/// A process, as the report describes it.
+#[derive(Debug, Clone)]
+struct WorkerFacts {
+    name: String,
+    status: String,
+    exit_code: Option<i64>,
+    /// `None` when nothing was started for it, and for the control worker,
+    /// whose enforcement is that of the report.
+    enforcement: Option<EnforcementFacts>,
+}
+
 #[derive(Debug, Clone)]
 struct ReportFacts {
     launch_id: String,
@@ -67,6 +78,9 @@ struct ReportFacts {
     result_exit_code: Option<i64>,
     runner_version: String,
     enforcement: EnforcementFacts,
+    control_worker: Option<WorkerFacts>,
+    /// The others.
+    workers: Vec<WorkerFacts>,
 }
 
 fn member<'a, 'b>(
@@ -227,9 +241,60 @@ fn extract_report_facts(report_text: &str) -> Result<ReportFacts, String> {
         None => None,
     };
 
-    let plan = object_member(&root, "plan")?;
+    let dry_run = bool_member(&root, "dry_run")?;
+    let mut workers = match member(&root, "workers") {
+        Some(workers) => workers
+            .to_array()
+            .map_err(|_| "guest report 'workers' is not an array".to_string())?
+            .map(|worker| extract_worker(&worker, dry_run))
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    }
+    .into_iter();
+
+    Ok(ReportFacts {
+        launch_id,
+        policy,
+        result_status,
+        result_exit_code,
+        runner_version,
+        enforcement: extract_report_enforcement(&root, dry_run)?,
+        control_worker: workers.next(),
+        workers: workers.collect(),
+    })
+}
+
+fn extract_worker(
+    worker: &nojson::RawJsonValue<'_, '_>,
+    dry_run: bool,
+) -> Result<WorkerFacts, String> {
+    let enforcement = match member(worker, "enforcement") {
+        Some(value) if value.kind() == nojson::JsonValueKind::Object => {
+            Some(extract_report_enforcement(&value, dry_run)?)
+        }
+        _ => None,
+    };
+    let exit_code = match member(worker, "exit_code") {
+        Some(value) if value.kind() == nojson::JsonValueKind::Null => None,
+        _ => i64_optional_member(worker, "exit_code")?,
+    };
+    Ok(WorkerFacts {
+        name: required_string(worker, "name")?,
+        status: required_string(worker, "status")?,
+        exit_code,
+        enforcement,
+    })
+}
+
+/// The digest the audit log should carry for the `plan` and the
+/// `observations` of `parent`: a report, or one of its workers.
+fn extract_report_enforcement(
+    parent: &nojson::RawJsonValue<'_, '_>,
+    dry_run: bool,
+) -> Result<EnforcementFacts, String> {
+    let plan = object_member(parent, "plan")?;
     let mut observation_states = Vec::new();
-    let observations = required_member(&root, "observations")?;
+    let observations = required_member(parent, "observations")?;
     for observation in observations
         .to_array()
         .map_err(|_| "guest report 'observations' is not an array".to_string())?
@@ -275,18 +340,11 @@ fn extract_report_facts(report_text: &str) -> Result<ReportFacts, String> {
         *count += 1;
     }
 
-    Ok(ReportFacts {
-        launch_id,
-        policy,
-        result_status,
-        result_exit_code,
-        runner_version,
-        enforcement: EnforcementFacts {
-            dry_run: bool_member(&root, "dry_run")?,
-            controls,
-            grants,
-            mechanism: extract_mechanism(&plan)?,
-        },
+    Ok(EnforcementFacts {
+        dry_run,
+        controls,
+        grants,
+        mechanism: extract_mechanism(&plan)?,
     })
 }
 
@@ -331,6 +389,18 @@ struct AuditScan {
     server_disconnected_line: Option<usize>,
     server_error_line: Option<usize>,
     enforcement: Vec<EnforcementFacts>,
+    /// By worker, in the order of the report.
+    workers: Vec<WorkerScan>,
+}
+
+/// The records about one process beside the control worker's.
+#[derive(Default)]
+struct WorkerScan {
+    started_line: Option<usize>,
+    stopped_line: Option<usize>,
+    error_line: Option<usize>,
+    exit_code: Option<i64>,
+    enforcement: Option<EnforcementFacts>,
 }
 
 fn detail_value<'a>(details: &'a str, key: &str) -> Option<&'a str> {
@@ -483,14 +553,15 @@ fn scan_audit_line(
             scan.server_error += 1;
             scan.server_error_line = Some(line_number);
         }
-        // A policy that needs several processes is refused before a
-        // container starts.
         "worker.started" | "worker.stopped" | "worker.error" => {
-            return Err(format!(
-                "audit line {line_number} is about a worker, but this host started one process"
-            ));
+            scan_worker_event(scan, report, line_number, &root, &event_type)?;
+            return Ok(true);
         }
-        _ => {}
+        _ => {
+            if let Some(name) = string_member(&root, "worker") {
+                worker_index(report, line_number, &name)?;
+            }
+        }
     }
 
     if let Some(enforcement) = member(&root, "enforcement") {
@@ -513,6 +584,143 @@ fn scan_audit_line(
         }
     }
     Ok(true)
+}
+
+/// Where the report has the worker `name`, `None` for the control worker.
+fn worker_index(
+    report: &ReportFacts,
+    line_number: usize,
+    name: &str,
+) -> Result<Option<usize>, String> {
+    if matches!(&report.control_worker, Some(control) if control.name == name) {
+        return Ok(None);
+    }
+    let at = report.workers.iter().position(|w| w.name == name);
+    at.map(Some).ok_or_else(|| {
+        format!("audit line {line_number} is about worker '{name}', which the report does not name")
+    })
+}
+
+fn scan_worker_event(
+    scan: &mut AuditScan,
+    report: &ReportFacts,
+    line_number: usize,
+    root: &nojson::RawJsonValue<'_, '_>,
+    event_type: &str,
+) -> Result<(), String> {
+    let name = required_string(root, "worker")?;
+    let Some(at) = worker_index(report, line_number, &name)? else {
+        return Err(format!(
+            "audit line {line_number} has '{event_type}' for the control worker"
+        ));
+    };
+    scan.workers
+        .resize_with(report.workers.len(), WorkerScan::default);
+    let worker = &mut scan.workers[at];
+    let line = match event_type {
+        "worker.started" => &mut worker.started_line,
+        "worker.stopped" => &mut worker.stopped_line,
+        _ => &mut worker.error_line,
+    };
+    if line.replace(line_number).is_some() {
+        return Err(format!(
+            "audit line {line_number} has a second '{event_type}' for worker '{name}'"
+        ));
+    }
+    if event_type == "worker.stopped" {
+        let details = string_member(root, "details").unwrap_or_default();
+        worker.exit_code = detail_value(&details, "exit_code=").and_then(|s| s.parse().ok());
+    }
+    if let Some(enforcement) = member(root, "enforcement")
+        && enforcement.kind() != nojson::JsonValueKind::Null
+    {
+        if worker.enforcement.is_some() {
+            return Err(format!(
+                "audit line {line_number} carries a second enforcement digest for worker '{name}'"
+            ));
+        }
+        worker.enforcement = Some(extract_audit_enforcement(&enforcement)?);
+    }
+    Ok(())
+}
+
+/// The control worker ends as the session does. When a session fails that had
+/// started, its process is only gone, with an exit code of its own: see
+/// `LaunchReport::finish`.
+fn check_control_worker(report: &ReportFacts, session_started: bool) -> Result<(), String> {
+    let Some(worker) = &report.control_worker else {
+        return Ok(());
+    };
+    let gone = report.result_status == "failed" && session_started;
+    let expected = match report.result_status.as_str() {
+        "running" => "running",
+        "failed" if !session_started => "failed",
+        _ => "exited",
+    };
+    if worker.status != expected || (!gone && worker.exit_code != report.result_exit_code) {
+        return Err(format!(
+            "the end of the control worker '{}' does not match the report result",
+            worker.name
+        ));
+    }
+    if worker.enforcement.is_some() {
+        return Err(format!(
+            "the control worker '{}' has an enforcement beside that of the report",
+            worker.name
+        ));
+    }
+    Ok(())
+}
+
+/// Each worker has the records its status in the report stands for, within
+/// the session.
+fn finish_workers(scan: &AuditScan, report: &ReportFacts) -> Result<(), String> {
+    let none = WorkerScan::default();
+    for (at, worker) in report.workers.iter().enumerate() {
+        let found = scan.workers.get(at).unwrap_or(&none);
+        let name = &worker.name;
+        let lines = (found.started_line, found.stopped_line, found.error_line);
+        let (first, last) = match (worker.status.as_str(), lines) {
+            ("not_started", (None, None, None)) => continue,
+            ("exited", (Some(first), Some(last), None)) => (first, last),
+            ("failed", (None, None, Some(line))) => (line, line),
+            (status, _) => {
+                return Err(format!(
+                    "the report says worker '{name}' is '{status}', but the audit log has other \
+                     records for it"
+                ));
+            }
+        };
+        if first > last {
+            return Err(format!(
+                "audit lifecycle ordering violation: worker '{name}' stopped before it started"
+            ));
+        }
+        let (Some(connected), Some(disconnected)) =
+            (scan.server_connected_line, scan.server_disconnected_line)
+        else {
+            return Err(format!(
+                "the audit log has records of worker '{name}', but no session"
+            ));
+        };
+        if first < connected || last > disconnected {
+            return Err(format!(
+                "audit lifecycle ordering violation: a record of worker '{name}' is outside the \
+                 session"
+            ));
+        }
+        if worker.status == "exited" && found.exit_code != worker.exit_code {
+            return Err(format!(
+                "the exit code of worker '{name}' does not match the report"
+            ));
+        }
+        if found.enforcement != worker.enforcement {
+            return Err(format!(
+                "the audit enforcement digest of worker '{name}' does not match the guest report"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn compare_order(first: Option<usize>, second: Option<usize>, what: &str) -> Result<(), String> {
@@ -664,7 +872,8 @@ fn finish_scan(scan: AuditScan, report: &ReportFacts) -> Result<(), String> {
             return Err("guest audit log contains multiple enforcement digests".to_string());
         }
     }
-    Ok(())
+    check_control_worker(report, scan.session_started == 1)?;
+    finish_workers(&scan, report)
 }
 
 fn for_each_limited_line<R: Read>(
@@ -816,19 +1025,169 @@ mod tests {
         .unwrap();
     }
 
+    /// `a` is the control worker, `b` the other one.
+    fn report_with_worker(status: &str, exit_code: &str, enforcement: bool) -> String {
+        let enforcement = if enforcement {
+            r#"{"backend":"landlock+seccomp","plan":{"controls":[{"id":"os.fs","layer":"os","mechanism":"landlock","state":"planned","reason":null}],"grants":[{"subject":{"kind":"private_tmpdir"},"origin":"runtime","state":"verified","reason":null}],"mechanism":null},"observations":[{"control":"os.fs","state":"verified"}]}"#
+        } else {
+            "null"
+        };
+        let report = report_json("exited", Some(0));
+        let workers = format!(
+            r#""workers":[{{"name":"a","control":true,"tools":["a"],"status":"exited","exit_code":0,"enforcement":null}},{{"name":"b","control":false,"tools":["b"],"status":"{status}","exit_code":{exit_code},"enforcement":{enforcement}}}],"result":"#
+        );
+        report.replacen("\"result\":", &workers, 1)
+    }
+
+    fn worker_line(
+        event_type: &str,
+        worker: &str,
+        rest: &str,
+        enforcement: Option<&str>,
+    ) -> String {
+        let details = format!("session_id=session-1{rest}");
+        audit_line(event_type, Some(&details), enforcement).replacen(
+            "\"event_type\"",
+            &format!("\"worker\":\"{worker}\",\"event_type\""),
+            1,
+        )
+    }
+
+    /// `events` go between `server.connected` and `server.disconnected`.
+    fn check_workers(events: &[String], report: &str) -> Result<(), String> {
+        let mut rows: Vec<_> = consistent_audit().lines().map(str::to_string).collect();
+        rows.splice(4..4, events.iter().cloned());
+        let audit = rows.join("\n") + "\n";
+        validate_guest_audit_report(
+            audit.as_bytes(),
+            report,
+            GuestAuditLogScope::DedicatedLaunch,
+        )
+    }
+
     #[test]
-    fn an_event_about_another_process_fails() {
-        for kind in ["worker.started", "worker.stopped", "worker.error"] {
-            let mut rows: Vec<_> = consistent_audit().lines().map(str::to_string).collect();
-            rows.insert(4, audit_line(kind, Some("session_id=session-1"), None));
-            let err = validate_guest_audit_report(
-                (rows.join("\n") + "\n").as_bytes(),
-                &report_json("exited", Some(0)),
-                GuestAuditLogScope::DedicatedLaunch,
-            )
-            .unwrap_err();
-            assert!(err.contains("is about a worker"), "{err}");
+    fn each_worker_has_the_records_of_its_status() {
+        let digest = enforcement_digest("verified");
+        let started = worker_line("worker.started", "b", "", Some(&digest));
+        let stopped = worker_line("worker.stopped", "b", " exit_code=3", None);
+        let error = worker_line("worker.error", "b", " no such file", None);
+        let call = worker_line("tool.call", "b", "", None);
+        let not_started = report_with_worker("not_started", "null", false);
+        let exited = report_with_worker("exited", "3", true);
+        let failed = report_with_worker("failed", "null", false);
+
+        check_workers(&[], &not_started).unwrap();
+        check_workers(&[started.clone(), call, stopped.clone()], &exited).unwrap();
+        check_workers(std::slice::from_ref(&error), &failed).unwrap();
+
+        let refused = [
+            (vec![], &exited, "other records"),
+            (vec![], &failed, "other records"),
+            (vec![error.clone()], &not_started, "other records"),
+            (vec![started.clone()], &exited, "other records"),
+            (
+                vec![started.clone(), stopped.clone(), error],
+                &exited,
+                "other records",
+            ),
+            (
+                vec![stopped.clone(), started.clone()],
+                &exited,
+                "stopped before",
+            ),
+            (
+                vec![started.clone(), stopped.clone(), stopped.clone()],
+                &exited,
+                "a second 'worker.stopped'",
+            ),
+            (
+                vec![
+                    started.clone(),
+                    stopped.replace("exit_code=3", "exit_code=0"),
+                ],
+                &exited,
+                "exit code",
+            ),
+            (
+                vec![
+                    started.replace("\"state\":\"verified\"", "\"state\":\"planned\""),
+                    stopped.clone(),
+                ],
+                &exited,
+                "digest",
+            ),
+        ];
+        for (events, report, reason) in refused {
+            let err = check_workers(&events, report).unwrap_err();
+            assert!(err.contains(reason), "{reason}: {err}");
         }
+
+        // Outside the session.
+        let mut rows: Vec<_> = consistent_audit().lines().map(str::to_string).collect();
+        rows.insert(3, started);
+        rows.insert(5, stopped);
+        let err = validate_guest_audit_report(
+            (rows.join("\n") + "\n").as_bytes(),
+            &exited,
+            GuestAuditLogScope::DedicatedLaunch,
+        )
+        .unwrap_err();
+        assert!(err.contains("outside the session"), "{err}");
+    }
+
+    #[test]
+    fn the_control_worker_ends_as_the_session_does() {
+        let session = report_with_worker("not_started", "null", false);
+        let control = r#""status":"exited","exit_code":0,"enforcement":null"#;
+        assert!(session.contains(control));
+        for other in [
+            r#""status":"failed","exit_code":0,"enforcement":null"#,
+            r#""status":"exited","exit_code":99,"enforcement":null"#,
+            r#""status":"exited","exit_code":null,"enforcement":null"#,
+        ] {
+            let err = check_workers(&[], &session.replacen(control, other, 1)).unwrap_err();
+            assert!(err.contains("the end of the control worker"), "{err}");
+        }
+        let own = report_with_worker("exited", "3", true);
+        let (_, own) = own.split_once(r#""exit_code":3,"#).unwrap();
+        let (own, _) = own.split_once("}],\"result\"").unwrap();
+        let other = format!(r#""status":"exited","exit_code":0,{own}"#);
+        let err = check_workers(&[], &session.replacen(control, &other, 1)).unwrap_err();
+        assert!(err.contains("enforcement beside"), "{err}");
+
+        let mut report = extract_report_facts(&session).unwrap();
+        report.result_status = "interrupted".to_string();
+        check_control_worker(&report, true).unwrap();
+
+        // A session that failed after its start leaves the code of the
+        // process, and one that never started has none.
+        report.result_status = "failed".to_string();
+        report.result_exit_code = Some(1);
+        check_control_worker(&report, true).unwrap();
+        check_control_worker(&report, false).unwrap_err();
+        let control = report.control_worker.as_mut().unwrap();
+        control.status = "failed".to_string();
+        control.exit_code = Some(1);
+        check_control_worker(&report, false).unwrap();
+        check_control_worker(&report, true).unwrap_err();
+    }
+
+    #[test]
+    fn a_record_of_an_unknown_process_fails() {
+        let report = report_with_worker("not_started", "null", false);
+        for kind in ["worker.started", "worker.stopped", "worker.error"] {
+            for (worker, report, reason) in [
+                ("c", &report, "does not name"),
+                ("a", &report, "for the control worker"),
+                ("b", &report_json("exited", Some(0)), "does not name"),
+            ] {
+                let err =
+                    check_workers(&[worker_line(kind, worker, "", None)], report).unwrap_err();
+                assert!(err.contains(reason), "{err}");
+            }
+        }
+        let err = check_workers(&[worker_line("tool.call", "c", "", None)], &report).unwrap_err();
+        assert!(err.contains("does not name"), "{err}");
     }
 
     #[test]

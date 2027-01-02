@@ -82,6 +82,7 @@ impl<'a> PreparedLaunch<'a> {
             }
             for worker in &mut self.workers {
                 worker.warden.pinned_launch = self.spawn_pin.is_some();
+                worker.warden.guest_spawn_pin = self.warden.guest_spawn_pin.clone();
             }
         }
         let audit = self.fail.audit_logger;

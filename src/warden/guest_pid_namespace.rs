@@ -1,29 +1,84 @@
-//! The private PID namespace of a single-workload guest whose runner is init.
-//! Linux adopts orphaned descendants into PID 1 and kills the namespace when
-//! PID 1 exits. This owner also collects descendants *before* releasing pins.
+//! The private PID namespace of a guest that runs one server and whose runner
+//! is init. Linux adopts orphaned descendants into PID 1 and kills the
+//! namespace when PID 1 exits. This owner also collects descendants *before*
+//! releasing pins.
+//!
+//! The processes of a server share the namespace, and an adopted process does
+//! not say whose it was. So the last of them collects what all of them left.
 
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::namespaced::open_pidfd;
 use crate::enforcement::{ControlState, GrantOrigin, GrantSubject, ProcessGrant};
 
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 
+/// One process's part in the namespace.
 pub(super) struct GuestPidNamespace {
+    shared: Arc<Shared>,
+    /// Its leader is gone, and it no longer counts as a member.
+    left: AtomicBool,
+    pin: Option<Arc<crate::verifier::hash::SpawnPin>>,
+}
+
+struct Shared {
+    /// Processes that were started, or are about to be, and not waited for.
+    members: Mutex<usize>,
     collected: AtomicBool,
     proc_task_children: bool,
-    pin: Option<std::sync::Arc<crate::verifier::hash::SpawnPin>>,
+}
+
+/// Where the processes of one server find the namespace the first of them
+/// has claimed.
+#[derive(Default)]
+pub(crate) struct GuestNamespaceSlot(Mutex<Option<Arc<Shared>>>);
+
+impl GuestNamespaceSlot {
+    /// A part in a namespace that another process of the server uses now.
+    pub(super) fn join(
+        &self,
+        pin: Option<Arc<crate::verifier::hash::SpawnPin>>,
+    ) -> Option<GuestPidNamespace> {
+        let slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = slot.as_ref()?;
+        let mut members = shared.members();
+        if *members == 0 {
+            return None;
+        }
+        *members += 1;
+        Some(GuestPidNamespace {
+            shared: shared.clone(),
+            left: AtomicBool::new(false),
+            pin,
+        })
+    }
+
+    /// Only the guest entry point of a single server opts into this scope.
+    pub(super) fn claim(
+        &self,
+        pin: Option<Arc<crate::verifier::hash::SpawnPin>>,
+    ) -> io::Result<GuestPidNamespace> {
+        let boundary = GuestPidNamespace::claim(pin)?;
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(boundary.shared.clone());
+        Ok(boundary)
+    }
+}
+
+impl Shared {
+    fn members(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.members.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl GuestPidNamespace {
-    /// Only the single-workload guest entry point opts into this scope.
-    pub(super) fn claim(
-        pin: Option<std::sync::Arc<crate::verifier::hash::SpawnPin>>,
-    ) -> io::Result<Self> {
+    /// A namespace without a process yet, for the first one.
+    pub(super) fn claim(pin: Option<Arc<crate::verifier::hash::SpawnPin>>) -> io::Result<Self> {
         if std::process::id() != 1 {
             return Err(io::Error::other("guest runner is not PID 1"));
         }
@@ -92,8 +147,12 @@ impl GuestPidNamespace {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| io::Error::other("guest PID namespace already claimed"))?;
         Ok(Self {
-            collected: AtomicBool::new(false),
-            proc_task_children,
+            shared: Arc::new(Shared {
+                members: Mutex::new(1),
+                collected: AtomicBool::new(false),
+                proc_task_children,
+            }),
+            left: AtomicBool::new(false),
             pin,
         })
     }
@@ -106,17 +165,14 @@ impl GuestPidNamespace {
             },
             origin: GrantOrigin::Runtime,
             state: ControlState::Verified,
-            reason: Some("the single-workload runner is PID 1 of a private PID namespace; orphaned descendants are adopted and reaped before release, and the kernel terminates the namespace on runner exit".into()),
+            reason: Some("the runner is PID 1 of a private PID namespace; orphaned descendants are adopted and reaped before release, and the kernel terminates the namespace on runner exit".into()),
         }
     }
 
     /// Signal only this init's own direct children; killing each generation
     /// causes the next one to be adopted even if it created a new session.
-    pub(super) fn terminate(&self) -> io::Result<()> {
-        if self.collected.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if !self.proc_task_children {
+    fn terminate(&self) -> io::Result<()> {
+        if !self.shared.proc_task_children {
             for entry in fs::read_dir("/proc")? {
                 if let Some(pid) = entry?.file_name().to_str().and_then(|s| s.parse().ok())
                     && pid != 1
@@ -141,10 +197,23 @@ impl GuestPidNamespace {
         Ok(())
     }
 
+    /// Whether another process of the server is still there. From then on
+    /// this one is not counted.
+    fn others_remain(&self) -> bool {
+        let mut members = self.shared.members();
+        if !self.left.swap(true, Ordering::AcqRel) {
+            *members -= 1;
+        }
+        *members > 0
+    }
+
     /// Called after the direct workload's exit status has been consumed or
     /// its wait owner has been dropped. Only ECHILD proves the tree is empty.
+    ///
+    /// While another process of the server is there, its exit status and its
+    /// descendants are not touched: that one collects them in the end.
     pub(super) fn collect_before(&self, deadline: std::time::Instant) -> io::Result<bool> {
-        if self.collected.load(Ordering::Acquire) {
+        if self.others_remain() || self.shared.collected.load(Ordering::Acquire) {
             return Ok(true);
         }
         loop {
@@ -167,7 +236,7 @@ impl GuestPidNamespace {
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
                 Some(libc::ECHILD) => {
-                    self.collected.store(true, Ordering::Release);
+                    self.shared.collected.store(true, Ordering::Release);
                     return Ok(true);
                 }
                 Some(libc::EINTR) => continue,
@@ -188,12 +257,11 @@ impl GuestPidNamespace {
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                // A single-workload PID 1 can claim only once. Once its
+                // The namespace can be claimed only once. Once its last
                 // collector is gone, the kernel tears down remaining members
                 // when PID 1 exits; its pin must live for that same lifetime.
-                static EXIT_PIN: std::sync::OnceLock<
-                    std::sync::Arc<crate::verifier::hash::SpawnPin>,
-                > = std::sync::OnceLock::new();
+                static EXIT_PIN: std::sync::OnceLock<Arc<crate::verifier::hash::SpawnPin>> =
+                    std::sync::OnceLock::new();
                 if let Some(pin) = self.pin.take() {
                     let _ = EXIT_PIN.set(pin);
                 }

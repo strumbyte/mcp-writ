@@ -759,19 +759,30 @@ impl BuildContext {
         policy_path: &Path,
         target: &crate::execution::ExecutionTarget,
     ) -> Result<(), ContainerError> {
-        self.copy_policy_for_server(policy_path, None, target)
+        self.copy_policy_for_server(policy_path, None, target, None)
     }
 
-    /// Bind the policy to `server` before inlining it into the image.
+    /// Bind the policy to `server` before inlining it into the image, whose
+    /// runner has `runner_caps`.
     pub fn copy_policy_for_server(
         &self,
         policy_path: &Path,
         server: Option<&str>,
         target: &crate::execution::ExecutionTarget,
+        runner_caps: Option<&crate::guest_report::RunnerCaps>,
     ) -> Result<(), ContainerError> {
+        use crate::container::policy_export::{inline_policy_to_kdl, load_and_bind_policy};
+        let failed = ContainerError::BuildFailed;
+        let bound =
+            load_and_bind_policy(policy_path, server, target).map_err(|e| failed(e.to_string()))?;
+        let workers = crate::policy::isolation::launch::workers(&bound, target)
+            .map_err(|e| failed(e.to_string()))?;
+        if let Some(reason) = crate::guest_report::workers_refusal(runner_caps, workers.len()) {
+            return Err(failed(reason));
+        }
+        let base_dir = policy_path.parent().unwrap_or_else(|| Path::new("."));
         let self_contained_kdl =
-            crate::container::policy_export::export_self_contained_kdl(policy_path, server, target)
-                .map_err(|e| ContainerError::BuildFailed(e.to_string()))?;
+            inline_policy_to_kdl(&bound, base_dir, target).map_err(|e| failed(e.to_string()))?;
         let dst = self.dir.join("policy.kdl");
         std::fs::write(&dst, self_contained_kdl).map_err(|e| {
             ContainerError::BuildFailed(format!(

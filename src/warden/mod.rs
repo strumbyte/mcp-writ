@@ -380,7 +380,7 @@ mod child;
 pub(crate) mod cleanup_executor;
 mod env;
 #[cfg(target_os = "linux")]
-mod guest_pid_namespace;
+pub(crate) mod guest_pid_namespace;
 // OS-agnostic verdict core shared by the user-space egress proxies —
 // compiled only where a consumer exists (Linux unotify/namespaced,
 // macOS CONNECT proxy).
@@ -573,7 +573,7 @@ pub struct Warden {
     /// None`) never reaches a spawn: the launch layer refuses first.
     #[cfg(target_os = "linux")]
     linux_selection: Option<select::LinuxSelection>,
-    /// Only the single-workload guest entrypoint may offer its own PID
+    /// Only the guest entrypoint, which runs one server, may offer its own PID
     /// namespace. The spawn path verifies kernel ownership before using it.
     #[cfg(target_os = "linux")]
     pub(crate) guest_entrypoint: bool,
@@ -587,6 +587,9 @@ pub struct Warden {
     /// The file grants it shares with the other processes of its server.
     #[cfg(windows)]
     pub(crate) shared_grants: Option<std::sync::Arc<SharedGrants>>,
+    /// Shared by the processes of a server in a guest.
+    #[cfg(target_os = "linux")]
+    pub(crate) guest_namespace: std::sync::Arc<guest_pid_namespace::GuestNamespaceSlot>,
     #[cfg(target_os = "linux")]
     pub(crate) guest_spawn_pin: Option<std::sync::Arc<crate::verifier::hash::SpawnPin>>,
     /// PR-33 — the allowlist snapshot the launch bound via
@@ -667,6 +670,8 @@ impl Warden {
             apart: false,
             #[cfg(windows)]
             shared_grants: None,
+            #[cfg(target_os = "linux")]
+            guest_namespace: Default::default(),
             #[cfg(target_os = "linux")]
             guest_spawn_pin: None,
             env_contract: None,

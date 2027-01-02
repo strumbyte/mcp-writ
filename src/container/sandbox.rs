@@ -6,7 +6,7 @@ use super::backends::{self, IsolationBackend, LaunchSpec, ShareMount};
 use super::{guest_audit, policy_export};
 use crate::enforcement::*;
 use crate::execution::{ExecutionTarget, IsolationKind, IsolationUnit, TargetArch, TargetOs};
-use crate::guest_report;
+use crate::guest_report::{self, WorkerTools};
 use crate::pe_magic;
 use crate::stop_signal::{INTERRUPT, StopSignals};
 use crate::verifier::fail_on::FailOn;
@@ -80,7 +80,14 @@ struct Prepared {
     payload_exe: crate::container::common::BoundArtifact,
     kdl: String,
     policy: crate::audit_log::PolicyAuditContext,
+    workers: Vec<WorkerTools>,
     server: Option<String>,
+}
+
+/// What the report of the guest has to name.
+struct ExpectedGuest {
+    runner: GuestRunnerIdentity,
+    workers: Vec<WorkerTools>,
 }
 
 fn local_directory(path: &Path) -> Result<PathBuf, String> {
@@ -244,6 +251,11 @@ fn prepare(
         return Err("windows-sandbox requires logging fail_closed=#true".into());
     }
     let policy = bound.audit_context().map_err(|e| e.to_string())?;
+    let workers =
+        crate::policy::isolation::launch::workers(&bound, &target()).map_err(|e| e.to_string())?;
+    if let Some(reason) = guest_report::workers_refusal(Some(&caps), workers.len()) {
+        return Err(reason);
+    }
     let server = bound.declared_servers().first().cloned();
     let kdl = policy_export::inline_policy_to_kdl(
         &bound,
@@ -262,6 +274,7 @@ fn prepare(
         relay,
         payload_exe,
         policy,
+        workers,
         kdl,
         server,
     })
@@ -449,7 +462,7 @@ fn observation(report: &mut LaunchReport, id: &'static str, state: ControlState,
 async fn collect(
     report: &mut LaunchReport,
     rw: &Path,
-    expected_runner: &GuestRunnerIdentity,
+    expected: &ExpectedGuest,
     report_key: &guest_report::GuestReportKey,
     require_controls: bool,
     startup: bool,
@@ -465,7 +478,7 @@ async fn collect(
     let read = guest_report::read_guest_report_within(
         &rw.join("report"),
         report.launch_id,
-        expected_runner,
+        &expected.runner,
         report_key,
         wait,
     )
@@ -481,6 +494,7 @@ async fn collect(
             // session closes, so only the final read can require a complete
             // audit lifecycle. `rw/logs` is a launch-private directory, not
             // an operator's shared append log.
+            let workers_error = guest_report::validate_workers(&text, &expected.workers).err();
             let audit_error = if startup {
                 None
             } else {
@@ -492,12 +506,12 @@ async fn collect(
                 .err()
                 .map(|e| format!("guest audit/report consistency check failed: {e}"))
             };
-            let state = if audit_error.is_some() {
+            let state = if audit_error.is_some() || workers_error.is_some() {
                 GuestReportState::Invalid
             } else {
                 GuestReportState::Received
             };
-            let error = [control_error, audit_error]
+            let error = [control_error, workers_error, audit_error]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -512,15 +526,39 @@ async fn collect(
         state,
         report_json: text,
         detail: error.clone(),
-        runner: Some(expected_runner.clone()),
+        runner: Some(expected.runner.clone()),
     });
     error.map_or(Ok(()), Err)
 }
 
 fn validate_controls(text: &str) -> Result<(), String> {
     let json = nojson::RawJson::parse(text).map_err(|e| e.to_string())?;
-    let observations = json
+    required_controls(json.value())?;
+    // The others have to be as confined as the control worker while they run.
+    let workers = json
         .value()
+        .to_member("workers")
+        .map_err(|e| e.to_string())?;
+    let Some(workers) = workers.optional() else {
+        return Ok(());
+    };
+    for worker in workers.to_array().map_err(|e| e.to_string())? {
+        let get = |key| worker.to_member(key).ok().and_then(|v| v.optional());
+        let text = |key| get(key).and_then(|v| v.as_string_str().ok());
+        let Some(enforcement) = get("enforcement") else {
+            continue;
+        };
+        if enforcement.kind() != nojson::JsonValueKind::Object || text("status") == Some("failed") {
+            continue;
+        }
+        required_controls(enforcement)
+            .map_err(|e| format!("worker '{}': {e}", text("name").unwrap_or_default()))?;
+    }
+    Ok(())
+}
+
+fn required_controls(parent: nojson::RawJsonValue<'_, '_>) -> Result<(), String> {
+    let observations = parent
         .to_member("observations")
         .and_then(|v| v.required())
         .map_err(|e| e.to_string())?;
@@ -590,7 +628,7 @@ pub async fn run(options: &SandboxRunOptions) -> Result<i32, Box<dyn std::error:
         report.write_to(path)?;
     }
     let mut session_dir = None;
-    let mut session_runner_identity = None;
+    let mut expected_guest = None;
     let report_key = guest_report::generate_report_key();
     // Register before any start, so Ctrl-C during staging/guest logon also
     // unwinds the owned-ID guard. The session driver uses the same signal.
@@ -599,19 +637,19 @@ pub async fn run(options: &SandboxRunOptions) -> Result<i32, Box<dyn std::error:
             options,
             &mut report,
             &mut session_dir,
-            &mut session_runner_identity,
+            &mut expected_guest,
             &report_key,
         ) => result,
         _ = tokio::signal::ctrl_c() => Ok(backends::SessionEnd::Interrupted(&INTERRUPT)),
     };
     if let Some(dir) = &session_dir {
         if matches!(result, Ok(backends::SessionEnd::Interrupted(_)))
-            && let Some(identity) = &session_runner_identity
+            && let Some(expected) = &expected_guest
         {
             let _ = collect(
                 &mut report,
                 &dir.join("rw"),
-                identity,
+                expected,
                 &report_key,
                 false,
                 false,
@@ -677,7 +715,7 @@ async fn run_inner(
     options: &SandboxRunOptions,
     report: &mut LaunchReport,
     session_dir: &mut Option<PathBuf>,
-    session_runner_identity: &mut Option<GuestRunnerIdentity>,
+    expected_guest: &mut Option<ExpectedGuest>,
     report_key: &guest_report::GuestReportKey,
 ) -> Result<backends::SessionEnd, String> {
     let host_ip = super::backends::windows_sandbox::prerequisites().await?;
@@ -688,10 +726,12 @@ async fn run_inner(
         &options.command,
     )?;
     report.policy = Some(prepared.policy);
-    let runner_identity = prepared
-        .runner_caps
-        .identity_with_digest(&prepared.runner.digest);
-    *session_runner_identity = Some(runner_identity.clone());
+    let expected = &*expected_guest.insert(ExpectedGuest {
+        runner: prepared
+            .runner_caps
+            .identity_with_digest(&prepared.runner.digest),
+        workers: prepared.workers,
+    });
     // The state root holds relay credentials and the staged policy for
     // every session beneath it — it must be owner-only, and it is pinned
     // so a swapped root cannot redirect the session dirs created next.
@@ -838,7 +878,7 @@ async fn run_inner(
         ControlState::Verified,
         "mutual launch credentials and protocol version accepted",
     );
-    let result = match collect(report, &rw, &runner_identity, report_key, true, true).await {
+    let result = match collect(report, &rw, expected, report_key, true, true).await {
         Ok(()) => {
             observation(
                 report,
@@ -865,7 +905,7 @@ async fn run_inner(
     let collected = collect(
         report,
         &rw,
-        &runner_identity,
+        expected,
         report_key,
         matches!(result, Ok(backends::SessionEnd::Exited(0))),
         false,
@@ -949,6 +989,19 @@ mod tests {
         // report verified.
         let process_unknown = r#"{"observations":[{"control":"os.process","state":"unknown"},{"control":"os.fs","state":"verified"},{"control":"os.net.outbound","state":"verified"}]}"#;
         assert!(validate_controls(process_unknown).is_err());
+        // Each process that ran has to record them as well.
+        let worker = |status, enforcement: &str| {
+            let own = observations("verified");
+            let own = own.strip_suffix('}').unwrap();
+            let worker =
+                format!(r#"{{"name":"b","status":"{status}","enforcement":{enforcement}}}"#);
+            validate_controls(&format!(r#"{own},"workers":[{worker}]}}"#))
+        };
+        worker("not_started", "null").unwrap();
+        worker("running", &observations("verified")).unwrap();
+        worker("failed", &observations("failed")).unwrap();
+        let err = worker("exited", &observations("failed")).unwrap_err();
+        assert!(err.contains("worker 'b'"), "{err}");
     }
 
     #[tokio::test]
@@ -959,7 +1012,7 @@ mod tests {
         std::fs::create_dir(rw.path().join("logs")).unwrap();
         let launch_id = uuid::Uuid::now_v7();
         let key = [7u8; guest_report::REPORT_KEY_LEN];
-        let identity = GuestRunnerIdentity {
+        let runner = GuestRunnerIdentity {
             version: "0.5.2".to_string(),
             capabilities: vec![
                 guest_report::GUEST_REPORT_CAP.to_string(),
@@ -971,8 +1024,12 @@ mod tests {
             r#"{{"schema_version":"{LAUNCH_REPORT_SCHEMA_VERSION}","launch_id":"{launch_id}","guest_runner":{{"version":"0.5.2","capabilities":["{}","{}"],"sha256":"{}"}}}}"#,
             guest_report::GUEST_REPORT_CAP,
             guest_report::GUEST_REPORT_AUTH_CAP,
-            identity.sha256
+            runner.sha256
         );
+        let expected = ExpectedGuest {
+            runner,
+            workers: Vec::new(),
+        };
         let signed = guest_report::sign_guest_report_json(&unsigned, &key).unwrap();
         std::fs::write(
             report_dir.join(guest_report::GUEST_REPORT_FILENAME),
@@ -998,7 +1055,7 @@ mod tests {
             workers: Vec::new(),
         };
 
-        let err = collect(&mut report, rw.path(), &identity, &key, false, false)
+        let err = collect(&mut report, rw.path(), &expected, &key, false, false)
             .await
             .unwrap_err();
         assert!(

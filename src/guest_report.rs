@@ -151,6 +151,10 @@ pub const GUEST_REPORT_CAP: &str = "guest-report-1";
 /// Capability token claiming per-launch authenticated report transport.
 pub const GUEST_REPORT_AUTH_CAP: &str = "guest-report-auth-1";
 
+/// Capability token claiming that the runner runs the tools of one server in
+/// separate processes, and reports each of them.
+pub const WORKERS_CAP: &str = "workers-1";
+
 /// Hard cap on a guest report file — reports are validated, not trusted.
 pub const MAX_GUEST_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -183,7 +187,7 @@ const MARKER_VALUE_LIMIT: usize = 1024;
 pub const RUNNER_CAPS_MARKER: &str = concat!(
     "MCP_WRIT_RUNNER_CAPS:{\"v\":\"",
     env!("CARGO_PKG_VERSION"),
-    "\",\"caps\":[\"guest-report-1\",\"guest-report-auth-1\"]}\0"
+    "\",\"caps\":[\"guest-report-1\",\"guest-report-auth-1\",\"workers-1\"]}\0"
 );
 
 /// Capabilities a runner binary claims, scanned from the marker in
@@ -205,6 +209,11 @@ impl RunnerCaps {
     /// Whether the runner claims authenticated report transport.
     pub fn guest_report_auth_capable(&self) -> bool {
         self.capabilities.iter().any(|c| c == GUEST_REPORT_AUTH_CAP)
+    }
+
+    /// Whether the runner claims separate processes for the tools of a server.
+    pub fn workers_capable(&self) -> bool {
+        self.capabilities.iter().any(|c| c == WORKERS_CAP)
     }
 
     /// Canonical JSON value recorded on built images as informational
@@ -237,6 +246,17 @@ impl RunnerCaps {
     }
 }
 
+/// Why the runner with `caps` cannot start a server in `workers` processes.
+pub fn workers_refusal(caps: Option<&RunnerCaps>, workers: usize) -> Option<String> {
+    if workers < 2 || caps.is_some_and(RunnerCaps::workers_capable) {
+        return None;
+    }
+    Some(format!(
+        "the policy needs {workers} processes for one server, and the selected \
+         mcp-secure-runner does not support that ({WORKERS_CAP}); use the runner of this release"
+    ))
+}
+
 /// The capability declaration of the runner this build produces — the
 /// same values [`RUNNER_CAPS_MARKER`] embeds in the binary. `sha256` is the
 /// lowercase hex digest of the executing runner bytes.
@@ -246,6 +266,7 @@ pub fn this_runner_identity(sha256: &str) -> GuestRunnerIdentity {
         capabilities: vec![
             GUEST_REPORT_CAP.to_string(),
             GUEST_REPORT_AUTH_CAP.to_string(),
+            WORKERS_CAP.to_string(),
         ],
         sha256: sha256.to_string(),
     }
@@ -735,8 +756,7 @@ pub fn validate_guest_report_text(
         return Err("guest report is not a JSON object".to_string());
     }
     match string_member(&root, "schema_version").as_deref() {
-        // Version 2 adds the workers. An older runner knows of none, and a
-        // session of several is refused before a container starts.
+        // Version 2 adds the workers, see `validate_workers`.
         Some("1" | crate::enforcement::LAUNCH_REPORT_SCHEMA_VERSION) => {}
         other => {
             return Err(format!(
@@ -744,17 +764,6 @@ pub fn validate_guest_report_text(
                 crate::enforcement::LAUNCH_REPORT_SCHEMA_VERSION
             ));
         }
-    }
-    let workers = root
-        .to_member("workers")
-        .ok()
-        .and_then(|member| member.optional())
-        .and_then(|workers| workers.to_array().ok())
-        .map_or(0, Iterator::count);
-    if workers > 1 {
-        return Err(format!(
-            "guest report names {workers} workers, but this host started one"
-        ));
     }
     match string_member(&root, "launch_id") {
         Some(id) if id == launch_id.to_string() => {}
@@ -810,10 +819,70 @@ pub fn validate_guest_report_text(
     Ok(())
 }
 
+/// A process of a launch as its report names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerTools {
+    pub name: String,
+    pub tools: Vec<String>,
+}
+
+/// Whether the report names the processes this host's policy asks for, each
+/// with its tools and the control worker first. Only a launch that failed
+/// may name none: the runner refused before it had planned them.
+pub fn validate_workers(text: &str, expected: &[WorkerTools]) -> Result<(), String> {
+    let json =
+        nojson::RawJson::parse(text).map_err(|e| format!("guest report is not valid JSON: {e}"))?;
+    let root = json.value();
+    let workers = match root.to_member("workers").ok().and_then(|m| m.optional()) {
+        Some(workers) => workers
+            .to_array()
+            .map_err(|_| "guest report 'workers' is not an array".to_string())?
+            .collect(),
+        None => Vec::new(),
+    };
+    if workers.is_empty() && !expected.is_empty() {
+        let result = root.to_member("result").ok().and_then(|m| m.optional());
+        let status = result.and_then(|result| string_member(&result, "status"));
+        if status.as_deref() == Some("failed") {
+            return Ok(());
+        }
+    }
+    if workers.len() != expected.len() {
+        return Err(format!(
+            "guest report names {} workers, but the policy has {}",
+            workers.len(),
+            expected.len()
+        ));
+    }
+    for (at, (worker, expected)) in workers.iter().zip(expected).enumerate() {
+        let name = string_member(worker, "name").unwrap_or_default();
+        let control = worker.to_member("control").ok().and_then(|m| m.optional());
+        let control = control.and_then(|c| c.as_boolean_str().ok());
+        let tools = worker.to_member("tools").ok().and_then(|m| m.optional());
+        let tools: Option<Vec<String>> = tools.and_then(|tools| {
+            let tools = tools.to_array().ok()?;
+            tools
+                .map(|t| Some(t.to_unquoted_string_str().ok()?.into_owned()))
+                .collect()
+        });
+        if name != expected.name
+            || control != Some(if at == 0 { "true" } else { "false" })
+            || tools.as_ref() != Some(&expected.tools)
+        {
+            return Err(format!(
+                "guest report worker {} ('{name}') is not the policy's worker '{}' with its tools",
+                at + 1,
+                expected.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate both the per-launch transport MAC and the report content.
-/// This is the complete predicate harnesses can use when they launched
-/// the runner directly rather than through `run-image`'s collection
-/// path.
+/// With [`validate_workers`], this is the complete predicate harnesses can
+/// use when they launched the runner directly rather than through
+/// `run-image`'s collection path.
 pub fn validate_signed_guest_report_text(
     text: &str,
     launch_id: uuid::Uuid,
@@ -1157,21 +1226,50 @@ mod tests {
     }
 
     #[test]
-    fn a_report_of_version_2_may_name_one_worker() {
-        let id = uuid::Uuid::now_v7();
-        let with = |workers: &str| {
-            guest_report_json(&id.to_string(), "0.5.0").replacen(
-                "\"schema_version\":\"1\"",
-                &format!("\"schema_version\":\"2\",\"workers\":{workers}"),
-                1,
-            )
+    fn a_report_names_the_workers_of_the_policy() {
+        let worker = |name: &str, tools: &[&str]| WorkerTools {
+            name: name.to_string(),
+            tools: tools.iter().map(|t| t.to_string()).collect(),
         };
-        let check = |text: &str| validate_guest_report_text(text, id, &expected_identity("0.5.0"));
-        for one in ["[]", "[{}]"] {
-            check(&with(one)).unwrap();
+        let two = [worker("a", &["a"]), worker("b", &["b", "c"])];
+        let report = |workers: &str, status: &str| {
+            format!(r#"{{"workers":[{workers}],"result":{{"status":"{status}"}}}}"#)
+        };
+        let a = r#"{"name":"a","control":true,"tools":["a"]}"#;
+        let b = r#"{"name":"b","control":false,"tools":["b","c"]}"#;
+        let both = format!("{a},{b}");
+        validate_workers(&report(&both, "exited"), &two).unwrap();
+        validate_workers(&report(a, "exited"), &two[..1]).unwrap();
+        // Up to version 3 there are none, and an older runner has no member.
+        validate_workers(&report("", "exited"), &[]).unwrap();
+        validate_workers("{}", &[]).unwrap();
+        // Refused before they were planned.
+        validate_workers(&report("", "failed"), &two).unwrap();
+        for (workers, expected) in [
+            ("".to_string(), &two[..]),
+            (a.to_string(), &two[..]),
+            (both.clone(), &two[..1]),
+            (both.clone(), &[]),
+            (format!("{b},{a}"), &two[..]),
+            (both.replace("\"b\",\"c\"", "\"b\""), &two[..]),
+            (both.replace("false", "true"), &two[..]),
+            ("{},{}".to_string(), &two[..]),
+        ] {
+            validate_workers(&report(&workers, "exited"), expected).unwrap_err();
         }
-        let error = check(&with("[{},{}]")).unwrap_err();
-        assert!(error.contains("2 workers"), "{error}");
+    }
+
+    #[test]
+    fn only_a_runner_that_says_so_runs_several_processes() {
+        let caps = scan_runner_caps(RUNNER_CAPS_MARKER.as_bytes()).unwrap();
+        assert_eq!(caps.capabilities, this_runner_identity("").capabilities);
+        assert_eq!(workers_refusal(Some(&caps), 3), None);
+        let old = expected_caps("0.5.0");
+        assert_eq!(workers_refusal(Some(&old), 1), None);
+        assert_eq!(workers_refusal(None, 1), None);
+        for caps in [Some(&old), None] {
+            assert!(workers_refusal(caps, 2).unwrap().contains("2 processes"));
+        }
     }
 
     #[test]

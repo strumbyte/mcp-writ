@@ -750,7 +750,22 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                                         host_runner.artifact.source.display()
                                     )),
                                 ));
-                                match &host_runner.analysis.caps {
+                                let caps = &host_runner.analysis.caps;
+                                let workers = policy.as_ref().and_then(|policy| {
+                                    crate::policy::isolation::launch::workers(policy, &guest_target)
+                                        .ok()
+                                });
+                                let workers = workers.map_or(0, |workers| workers.len());
+                                if let Some(reason) =
+                                    crate::guest_report::workers_refusal(caps.as_ref(), workers)
+                                {
+                                    report.checks.push(failing_check(
+                                        "runner.workers",
+                                        reason,
+                                        "install or select a current mcp-secure-runner".to_string(),
+                                    ));
+                                }
+                                match caps {
                                     Some(caps)
                                         if caps.guest_report_capable()
                                             && caps.guest_report_auth_capable() =>
@@ -1066,8 +1081,10 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                 ) && k.status == PlanCheckStatus::Fail
             }),
             "launch.runner" => report.checks.iter().any(|k| {
-                matches!(k.id, "image.inspect" | "runner.entrypoint" | "runner.host")
-                    && k.status == PlanCheckStatus::Fail
+                matches!(
+                    k.id,
+                    "image.inspect" | "runner.entrypoint" | "runner.host" | "runner.workers"
+                ) && k.status == PlanCheckStatus::Fail
             }),
             "launch.policy" => policy.is_none(),
             _ => false,

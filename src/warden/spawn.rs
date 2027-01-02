@@ -127,13 +127,18 @@ impl Warden {
         required_by_policy: bool,
         cgroup_obstacle: Option<&str>,
     ) -> Result<Option<guest_pid_namespace::GuestPidNamespace>, WardenError> {
+        // Where one process of the server is collected with the namespace, all
+        // are: its collector ends whatever it finds there.
+        if let Some(boundary) = self.guest_namespace.join(self.guest_spawn_pin.clone()) {
+            return Ok(Some(boundary));
+        }
         if (!required_by_policy && !self.pinned_launch) || cgroup.is_some() {
             return Ok(None);
         }
         let reason = if self.guest_entrypoint {
-            match guest_pid_namespace::GuestPidNamespace::claim(self.guest_spawn_pin.clone()) {
+            match self.guest_namespace.claim(self.guest_spawn_pin.clone()) {
                 Ok(boundary) => return Ok(Some(boundary)),
-                Err(e) => format!("; single-workload guest PID namespace unavailable: {e}"),
+                Err(e) => format!("; guest PID namespace unavailable: {e}"),
             }
         } else {
             String::new()
@@ -1569,8 +1574,11 @@ impl Warden {
                                     ),
                                 );
                             }
+                            // What it left behind in a shared namespace ends
+                            // with the session, and may hold the pipe so long.
+                            let shared = self.apart && guest_pid_namespace.is_some();
                             let (stdout, stdout_cutoff) =
-                                child::session_stdout(stdout, !verified_boundary);
+                                child::session_stdout(stdout, shared || !verified_boundary);
                             SpawnAttempt::ok(
                                 report,
                                 RunningChild {
@@ -1953,8 +1961,10 @@ impl Warden {
                                     lifetime_grant(&lifetime_cgroup, LifetimeGrantMode::Unconfined)
                                 }
                             });
-                            let (stdout, stdout_cutoff) =
-                                child::session_stdout(stdout, guest_pid_namespace.is_none());
+                            let (stdout, stdout_cutoff) = child::session_stdout(
+                                stdout,
+                                self.apart || guest_pid_namespace.is_none(),
+                            );
                             SpawnAttempt::ok(
                                 report,
                                 RunningChild {

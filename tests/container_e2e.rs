@@ -1746,6 +1746,254 @@ impl ReportLaunch {
     }
 }
 
+// ─── The tools of one server in separate processes ───────────────────────────
+
+/// What the processes of the server may reach, beside their tools.
+#[cfg(target_os = "linux")]
+const WORKER_POLICY: &str = r#"policy version=4
+defaults { syscalls {
+    allow "read" "write" "close" "openat" "open" "newfstatat" "stat" "fstat" "lstat" "statx"
+    allow "lseek" "mmap" "mprotect" "munmap" "mremap" "brk" "rt_sigaction" "rt_sigprocmask"
+    allow "rt_sigreturn" "ioctl" "pread64" "readv" "writev" "getcwd" "fcntl" "pipe2" "execve"
+    allow "exit" "exit_group" "kill" "getpid" "getppid" "gettid" "sigaltstack" "futex" "clock_gettime"
+    allow "getrandom" "prctl" "arch_prctl" "set_tid_address" "set_robust_list" "sched_getaffinity"
+    allow "madvise" "prlimit64" "rseq" "getdents64" "access" "faccessat" "readlink" "readlinkat"
+    allow "uname" "sysinfo" "poll"
+} }
+runtime { filesystem { allow "/usr/local/bin/worker-server" mode="exec"; } }
+server "test-server" {
+    workers "split" control="a"
+    tool "a" { filesystem { allow "/srv/t/a" mode="write" argument=#false } }
+    tool "b" { filesystem { allow "/srv/t/b" argument=#false } }
+    tool "c" { filesystem { allow "/srv/t/c" argument=#false } }
+}
+"#;
+
+#[cfg(target_os = "linux")]
+impl ReportLaunch {
+    /// A server whose tools need a process each. In the image of the second
+    /// name, `b` describes its tools in another way than the others.
+    async fn prepare_workers() -> Option<Self> {
+        let Some(engine) = get_engine_cmd().await else {
+            common::skip_container_test("no container engine");
+            return None;
+        };
+        let (runner_path, runner_dir) = match get_linux_runner(engine).await {
+            Ok(v) => v,
+            Err(e) => {
+                common::skip_container_test(&format!("failed to get Linux runner: {e}"));
+                return None;
+            }
+        };
+        let temp_dir = TestDirGuard(create_temp_dir().expect("temp dir"));
+        let context = temp_dir.path().join("context");
+        std::fs::create_dir(&context).unwrap();
+        let built = StdCommand::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--edition=2021", "-C", "target-feature=+crt-static", "-o"])
+            .arg(context.join("worker-server"))
+            .arg(fixtures_dir().join("windows_isolation/worker_server.rs"))
+            .output()
+            .expect("run rustc");
+        let errors = String::from_utf8_lossy(&built.stderr);
+        assert!(built.status.success(), "{errors}");
+
+        let images = [unique_image_name("workers"), unique_image_name("mismatch")];
+        for (image, cmd) in images.iter().zip(["", r#"[\"mismatch\"]"#]) {
+            let dockerfile = format!(
+                r#"FROM {BASE_OS_IMAGE}
+COPY worker-server /usr/local/bin/worker-server
+RUN mkdir -p /var/log/mcp-secure /srv/t/a /srv/t/b /srv/t/c && touch /srv/t/a/file /srv/t/b/file /srv/t/c/file
+ENV MCP_ORIG_ENTRYPOINT="[\"/usr/local/bin/worker-server\",\"/srv/t\"]" MCP_ORIG_CMD="{cmd}"
+ENTRYPOINT ["/usr/local/bin/mcp-secure-runner"]
+"#
+            );
+            std::fs::write(context.join("Dockerfile"), dockerfile).unwrap();
+            let out = timeout(
+                Duration::from_secs(TIMEOUT_SECS),
+                Command::new(engine)
+                    .args(["build", "-t", image, "."])
+                    .env("DOCKER_BUILDKIT", "1")
+                    .current_dir(&context)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("the build ends")
+            .expect("run the build");
+            let errors = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{errors}");
+        }
+        let [secure_image, base_image] = images;
+        let launch = Self {
+            engine,
+            runner_pin: common::sha256_pin_of(&runner_path),
+            runner_path,
+            _runner_dir: runner_dir,
+            base_image,
+            secure_image,
+            report_path: temp_dir.path().join("report.json"),
+            policy_path: temp_dir.path().join("policy.kdl"),
+            temp_dir,
+        };
+        std::fs::create_dir_all(launch.log_dir()).unwrap();
+        std::fs::create_dir_all(launch.staging_dir()).unwrap();
+        std::fs::write(&launch.policy_path, WORKER_POLICY).unwrap();
+        Some(launch)
+    }
+
+    /// Runs one session with these tool calls, whose answers it returns: the
+    /// process that answered with what it said, or the error. `FIRST` stands
+    /// for the process that answered the first call.
+    async fn talk(&self, calls: &[(&str, &str)]) -> (Vec<(String, String)>, String, String) {
+        for entry in std::fs::read_dir(self.log_dir()).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        let _ = std::fs::remove_file(&self.report_path);
+        let mut child = self
+            .command()
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start run-image");
+        let mut input = child.stdin.take().unwrap();
+        let mut frames = vec![
+            common::INIT_REQUEST.to_string(),
+            common::INITIALIZED_NOTIF.to_string(),
+            r#"{"jsonrpc":"2.0","id":0,"method":"tools/list","params":{}}"#.to_string(),
+        ];
+        frames.extend(calls.iter().enumerate().map(|(at, (tool, arguments))| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"{tool}","arguments":{{{arguments}}}}}}}"#,
+                at + 1
+            )
+        }));
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut answers: Vec<String> = Vec::new();
+        for frame in frames {
+            let frame = match answers.get(2) {
+                Some(answer) => frame.replace("FIRST", &answered(answer).0),
+                None => frame,
+            };
+            // The guard may be gone already; the answer then stays away.
+            let _ = input.write_all(format!("{frame}\n").as_bytes()).await;
+            if !frame.contains("\"id\"") {
+                continue;
+            }
+            let line = timeout(Duration::from_secs(TIMEOUT_SECS), lines.next_line())
+                .await
+                .expect("an answer");
+            let Ok(Some(line)) = line else {
+                break;
+            };
+            answers.push(line);
+        }
+        drop(input);
+        let out = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait_with_output())
+            .await
+            .expect("the session ends")
+            .unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{errors}");
+        assert_eq!(answers.len(), calls.len() + 2, "{errors}");
+        let said = answers
+            .iter()
+            .skip(2)
+            .map(|answer| answered(answer))
+            .collect();
+        let report = std::fs::read_to_string(&self.report_path).expect("read report");
+        let logs = std::fs::read_dir(self.log_dir()).unwrap();
+        let audit = logs
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        (said, report, audit)
+    }
+}
+
+/// The process that gave this answer with what it said, or the error.
+#[cfg(target_os = "linux")]
+fn answered(answer: &str) -> (String, String) {
+    if answer.contains("\"error\"") {
+        return (String::new(), answer.to_string());
+    }
+    // The guard may put a text of its own before that of the server.
+    let text = answer.rsplit("\"text\"").next().unwrap();
+    let text = text.split('"').nth(1).unwrap();
+    let (pid, said) = text.split_once(' ').unwrap_or_else(|| panic!("{answer}"));
+    (pid.to_string(), said.to_string())
+}
+
+/// Status of each worker in the guest's report, which the host accepted.
+#[cfg(target_os = "linux")]
+fn guest_workers(report: &str) -> Vec<String> {
+    let report = nojson::RawJson::parse(report).expect("report should be valid JSON");
+    fn member<'a>(value: nojson::RawJsonValue<'a, 'a>, name: &str) -> nojson::RawJsonValue<'a, 'a> {
+        value.to_member(name).unwrap().required().unwrap()
+    }
+    let guest = member(report.value(), "guest");
+    let text = |value| {
+        nojson::RawJsonValue::to_unquoted_string_str(value)
+            .unwrap()
+            .into_owned()
+    };
+    assert_eq!(text(member(guest, "state")), "received");
+    let workers = member(member(guest, "report"), "workers");
+    workers
+        .to_array()
+        .unwrap()
+        .map(|w| format!("{} {}", text(member(w, "name")), text(member(w, "status"))))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_container_runs_tools_in_separate_processes() {
+    let _lock = DOCKER_LOCK.lock().await;
+    let Some(mut launch) = ReportLaunch::prepare_workers().await else {
+        return;
+    };
+    let read = |name: &str| format!(r#""op":"read","name":"{name}""#);
+    let [a, b] = [read("a"), read("b")];
+
+    // The others are not started before their tools are called.
+    let (said, report, audit) = launch.talk(&[("a", &a), ("a", &b)]).await;
+    assert_eq!([&*said[0].1, &*said[1].1], ["ok", "PermissionError"]);
+    assert_eq!(
+        guest_workers(&report),
+        ["a exited", "b not_started", "c not_started"]
+    );
+    assert!(!audit.contains("\"worker."), "{audit}");
+
+    // They share the PID namespace, but no signal passes between them.
+    let calls = [
+        ("a", &*a),
+        ("b", &b),
+        ("b", &a),
+        ("a", &b),
+        ("b", r#""op":"kill","pid":FIRST"#),
+    ];
+    let (said, report, audit) = launch.talk(&calls).await;
+    let results: Vec<_> = said.iter().map(|(_, said)| said.as_str()).collect();
+    let refused = "PermissionError";
+    assert_eq!(results, ["ok", "ok", refused, refused, refused]);
+    assert_eq!(said[1].0, said[2].0);
+    assert_ne!(said[0].0, said[1].0, "another process has the other tool");
+    assert_eq!(
+        guest_workers(&report),
+        ["a exited", "b exited", "c not_started"]
+    );
+    assert!(audit.contains("worker.started") && audit.contains("worker.stopped"));
+
+    // The second does not fit the first, which goes on.
+    std::mem::swap(&mut launch.base_image, &mut launch.secure_image);
+    let calls = [("b", &*b), ("a", &a), ("c", ""), ("b", &b), ("a", &b)];
+    let (said, report, audit) = launch.talk(&calls).await;
+    assert_eq!([&*said[0].0, &*said[3].0], ["", ""], "{said:?}");
+    assert_eq!([&*said[1].1, &*said[4].1], ["ok", "PermissionError"]);
+    assert_eq!(guest_workers(&report), ["a exited", "b failed", "c exited"]);
+    assert!(audit.contains("worker.error"), "{audit}");
+    launch.delete_images().await;
+}
+
 // ─── Test 5: run-image --report refuses a legacy runner ──────────────────────
 
 #[tokio::test]

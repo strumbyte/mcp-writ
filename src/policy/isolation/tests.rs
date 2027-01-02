@@ -191,10 +191,13 @@ fn a_split_policy_starts_only_where_the_processes_stay_apart() {
         substrate: crate::execution::ExecutionSubstrate::Container,
         ..linux
     };
-    let err = launch::check_launch(&policy, &container).unwrap_err();
-    assert!(err.to_string().contains("needs 3"), "{err}");
-    let err = launch::check_guest_launch(&policy).unwrap_err();
-    assert!(err.to_string().contains("separate processes"), "{err}");
+    // There its runner keeps them apart, and reports them by these names.
+    launch::check_launch(&policy, &container).unwrap();
+    launch::check_guest_launch(&policy).unwrap();
+    let workers = launch::workers(&policy, &container).unwrap();
+    let names: Vec<_> = workers.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(names, ["read_file", "copy_file", "convert"]);
+    assert!(workers.iter().all(|w| w.tools == [w.name.clone()]));
     let err = load_kdl_policy_for_resolver(&path, "default").unwrap_err();
     assert!(err.to_string().contains("'dns-gate'"), "{err}");
 }

@@ -714,7 +714,7 @@ mcp-writ run-image [OPTIONS] <image>
 | `--runner-binary <path>` | | *（自動検出）* | イメージのランナーパスへ読み取り専用でマウントするホスト側 `mcp-secure-runner` — ゲスト enforcement が実行するバイト。既定解決は `MCP_SECURE_RUNNER_PATH`、次に mcp-writ バイナリ隣の `runners/<dist-name>`。ホスト認証済みランナーが解決できなければ起動を拒否する — イメージ内のランナーバイトは enforcement の権威ではなく、イメージダイジェスト pin もそれを enforcement コンポーネントとして認証しない |
 | `--allow-mutable-tag` | | off | 必須の `@sha256:<digest>` に代えて変更可能なタグを許可 |
 | `--log-dir <path>` | | *（なし）* | 永続化するコンテナログファイルのディレクトリ（`/var/log/mcp-secure` にマウント）。`--log-dir` なしで `--report` を要求した場合は、レポート整合性をホストで検証するためだけに、起動専用の監査証拠ディレクトリが同じゲストパスへマウントされ、起動 staging とともに削除される |
-| `--report <path>` | | *（なし）* | 起動レポート（計画＋ホスト観測＋最終結果。`run --report` と同一スキーマ）を `<path>` に JSON で書き出す。出力先はエンジン呼び出しの前に検証され、書き込めない場合は失敗。ゲスト側の制御適用はホストが推測して記録せず、ホスト認証済みランナーが `guest-report-1` と `guest-report-auth-1` の両方の能力を持つ場合のみ、認証済みゲストレポートをゲスト監査ストリームと照合したうえで `guest` フィールドに添付される。`--report` 指定時にいずれかの能力を欠くランナーは起動前に拒否される |
+| `--report <path>` | | *（なし）* | 起動レポート（計画＋ホスト観測＋最終結果。`run --report` と同一スキーマ）を `<path>` に JSON で書き出す。出力先はエンジン呼び出しの前に検証され、書き込めない場合は失敗。ゲスト側の制御適用はホストが推測して記録せず、ホスト認証済みランナーが `guest-report-1` と `guest-report-auth-1` の両方の能力を持つ場合のみ、認証済みゲストレポートをゲスト監査ストリームと照合したうえで `guest` フィールドに添付される。`--report` 指定時にいずれかの能力を欠くランナーは起動前に拒否される。v4 のポリシーが複数のプロセスを要する場合は、`--report` の有無によらず `workers-1` の能力も要り、`wrap-image` と `containerize` でも同じである |
 | `--verbose` | `-v` | off | 詳細出力を有効にする |
 | `--max-frame-bytes <n>` | | `10485760`（10 MiB） | ゲスト Auditor の JSON-RPC フレーム上限。`run --max-frame-bytes` と同義。`MCP_WRIT_MAX_FRAME_BYTES` でランナーへ渡る — イメージに焼き込まれた値は起動時にクリアされ、ホストが選んだ上限だけが適用される |
 
