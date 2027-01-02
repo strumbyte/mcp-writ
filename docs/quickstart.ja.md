@@ -463,6 +463,14 @@ mcp-writ run --linux-mechanism namespaced --policy policy.kdl \
 > ポリシーは成立すべき内容を宣言し、機構はホストがそれをどう届けられる
 > かを決めます。
 
+## ツールごとに権限を分ける
+
+ここまでのポリシーでは、1つのプロセスがサーバーの全権限を持ちます。書き込む
+ツールと読み取るだけのツールを別々のプロセスで動かすには、`policy version=4`
+を使います。書き方は `examples/policies/v4/filesystem.kdl` の冒頭に示して
+います。今のポリシーを書き換える場合は
+[ポリシーを v4 へ移行する](policy-v4-migration.ja.md)を参照してください。
+
 ## 注意点
 
 - Landlock/seccomp は Linux のみの要件です — Linux のサンドボックス起動に

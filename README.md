@@ -463,6 +463,31 @@ server "my-mcp-server" {
 }
 ```
 
+Up to version 3, all tools of a server share one process and its permissions. With `policy version=4`, tools with different permissions run in separate processes. Here the process of `read_file` cannot write:
+
+```kdl
+policy version=4
+
+runtime {
+    filesystem {
+        allow "/usr/lib/**" mode="exec"
+        allow "/opt/mcp-server/**" mode="read"
+    }
+}
+
+server "my-mcp-server" {
+    workers "split"
+    tool "read_file" side_effect="read_only" {
+        filesystem { allow "/workspace/**" }
+    }
+    tool "write_file" side_effect="write" {
+        filesystem { allow "/workspace/**" mode="write" }
+    }
+}
+```
+
+See [Moving a policy to version 4](docs/policy-v4-migration.md) for how to rewrite a policy and for what does not work yet.
+
 See [policy.example.kdl](policy.example.kdl) for a complete example (including `secret-overlay`, `side_effect`, opt-in `trajectory`, and the MRTR `input_responses` note). On Windows, a host allowlist combined with `deny host="*"` is rejected at policy load; see [Platform notes (Windows)](docs/guide.md#platform-notes-windows).
 
 ## Security boundaries
@@ -620,6 +645,7 @@ Licensed under the MIT License. See [LICENSE](LICENSE).
 - [Documentation index](docs/README.md)
 - [User guide](docs/guide.md) / [日本語ガイド](docs/guide.ja.md)
 - [Writing a policy](docs/policy-authoring.md) / [ポリシー作成ガイド](docs/policy-authoring.ja.md)
+- [Moving a policy to version 4](docs/policy-v4-migration.md) / [ポリシーを v4 へ移行する](docs/policy-v4-migration.ja.md)
 - [Agent guide](docs/agent-guide.md) / [エージェントガイド](docs/agent-guide.ja.md)
 - [Policy example](policy.example.kdl)
 - [Module guide](docs/modules.md)

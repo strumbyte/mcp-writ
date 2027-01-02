@@ -545,6 +545,8 @@ Migrating a v2 document: bump `policy version` to `3`, then run `mcp-writ policy
 
 Up to version 3 all tools of a server run in one process, so the OS grants every tool the sum of all tools' permissions. A load now warns (`tool-union`) with the tool and path whenever such a grant reaches a tool that does not declare it (on Linux; the other systems do not pass tool paths to the OS), or when `defaults.filesystem` may write where a tool only reads. The warning changes no decision.
 
+To rewrite an existing policy, follow [Moving a policy to version 4](policy-v4-migration.md).
+
 Version 4 declares which tools may share a process (a *worker*). **This build starts a version 4 policy only when all of the following hold;** otherwise `run` and the container commands stop with an explanation, and `check` and `plan` still show the layout:
 
 - one worker is enough (every tool has the same permissions, or `workers "shared"` accepts the sum), or it runs without a container and the workers can be kept apart (below); and

@@ -1221,6 +1221,18 @@ mcp-writ policy resolve --policy policy.kdl --allow-external-schema
 | `server` `docker-manifest-hash` | ダイジェスト + `target=` | いいえ | — | ピンしたコンテナイメージのマニフェストダイジェスト。起動時に検証されるが、単独ではプロセスを束縛できない |
 | `server` `tools-list-hash` | `"sha256:<64hex>"` | いいえ | — | **広告全件** の `tools/list` に対する v4 ダイジェスト（フィルタ後のビューではない）。上記の初見スキャン説明を参照 |
 
+`policy version=4` では、`defaults.filesystem` と `defaults.network` を使えません。代わりに次の項目があります。
+
+| ノード / 属性 | 説明 |
+|---|---|
+| `runtime` の `filesystem` / `network` / `process` | サーバーのどのプロセスにも、起動のために必要なもの。最上位か `server` の中に書く。`secret-overlay` と `nat64` は最上位の `runtime` に書く |
+| `server` の `workers` | `"split"` は権限の違うツールを別々のプロセスで、`"shared"` は全ツールを1つのプロセスで動かす。`control="ツール名"` で、ツール呼び出し以外に応答するプロセスを選ぶ |
+| `tool` の `worker` | 同じ名前を付けたツールは、同じプロセスで動く |
+| `tool.filesystem` の `allow` / `deny` の `argument=` | 規則を1つの引数に限る。`allow` に `#false` を付けると、どの引数でもそのパスを指定できない |
+| `tool` の `process { allow }`、`tool.network` の `inbound allow=#true` | 子プロセスの起動と、接続の待ち受け。書かなければどちらも拒否 |
+
+規則と、OS ごとに強制できる範囲は[ポリシー作成ガイド](policy-authoring.ja.md#policy-version4--ワーカーごとの権限先行版)、旧版からの書き換えは[ポリシーを v4 へ移行する](policy-v4-migration.ja.md)を参照。
+
 ### パス不要ツールとランタイムのファイルアクセス
 
 echo・計算・ランタイム情報取得などのツールは、実行ファイルの読み込みにOS権限が必要でも、

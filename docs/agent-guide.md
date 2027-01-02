@@ -84,7 +84,8 @@ Only add `--live-discovery` (which runs `tools/list` inside Warden) when the use
 * If `--output` is refused because another principal can replace the directory, omit `--output` and capture stdout, or choose a directory only the operator can write. Do not set `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
 * Keep every `// REVIEW:` comment intact until the user decides.
 * Each `// seeded from ...` grant carries a `// REVIEW: runtime-seed:` marker. List the grants the server does not appear to need and propose their removal; delete them only after the user agrees. Never invent data/workspace paths not requested by the user.
-* Use `policy version=3` for new drafts unless extending an existing v1/v2 policy (in which case check composition differences with `policy resolve --version-diff`).
+* Use `--policy-version 4` instead when the tools need different permissions and the server runs without a container. Each group of tools then runs in a process that can use only its own permissions. Follow the notes in the draft, and read the processes and their permissions in `worker_plan` of `check`. To rewrite an existing policy, follow [Moving a policy to version 4](policy-v4-migration.md).
+* Otherwise use `policy version=3` for new drafts, unless extending an existing v1/v2 policy (in which case check composition differences with `policy resolve --version-diff`).
 
 ### Step 4: Inspect composition and warnings
 
