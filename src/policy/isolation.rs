@@ -138,6 +138,7 @@ pub struct RuntimeGrants {
     /// `deny host="*"`.
     pub open_egress: Option<bool>,
     pub inbound: Option<bool>,
+    pub system_certificate_check: Option<bool>,
     pub process: Option<bool>,
     /// The block carried `replace=#true`; consumed by composition.
     pub fs_replace: bool,
@@ -233,11 +234,15 @@ impl RuntimeGrants {
         if over.network_replace {
             self.open_egress = None;
             self.inbound = None;
+            self.system_certificate_check = None;
         }
         self.fs_alone |= over.fs_alone;
         self.network_alone |= over.network_alone;
         self.open_egress = over.open_egress.or(self.open_egress);
         self.inbound = over.inbound.or(self.inbound);
+        self.system_certificate_check = over
+            .system_certificate_check
+            .or(self.system_certificate_check);
         self.process = over.process.or(self.process);
         // The flag follows the block's latest writer.
         if over.fs_replace || over.fs != FsPolicy::default() {
@@ -273,6 +278,9 @@ impl RuntimeGrants {
         }
         if self.inbound == Some(true) {
             items.push("inbound".into());
+        }
+        if self.system_certificate_check == Some(true) {
+            items.push("system-certificate-check".into());
         }
         items
     }
@@ -484,12 +492,16 @@ impl Policy {
             if own.network_alone {
                 runtime.network.outbound.deny_all_others = true;
                 runtime.network.inbound.allow_listen = false;
+                runtime.network.system_certificate_check = false;
             }
             if let Some(open) = own.open_egress {
                 runtime.network.outbound.deny_all_others = !open;
             }
             if let Some(listen) = own.inbound {
                 runtime.network.inbound.allow_listen = listen;
+            }
+            if let Some(check) = own.system_certificate_check {
+                runtime.network.system_certificate_check = check;
             }
             if let Some(process) = own.process {
                 runtime.process = process;

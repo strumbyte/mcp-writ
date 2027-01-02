@@ -45,10 +45,29 @@ fn parse_inbound_node(node: &kdl::KdlNode, version: u32) -> Result<bool, PolicyE
     if version >= ISOLATION_VERSION {
         refuse_extras(node, &["allow"], 0, "'inbound'")?;
     }
+    allow_flag(node)
+}
+
+/// The name of the node for [`crate::policy::NetworkPolicy::system_certificate_check`].
+pub(crate) const CERTIFICATE_CHECK: &str = "system-certificate-check";
+
+fn parse_certificate_check_node(node: &kdl::KdlNode, seen: &mut bool) -> Result<bool, PolicyError> {
+    if std::mem::replace(seen, true) {
+        return Err(PolicyError::KdlParse(format!(
+            "duplicate '{CERTIFICATE_CHECK}' in network block"
+        )));
+    }
+    refuse_extras(node, &["allow"], 0, &format!("'{CERTIFICATE_CHECK}'"))?;
+    allow_flag(node)
+}
+
+/// The `allow=` of a node in a network block that is no more than a switch.
+fn allow_flag(node: &kdl::KdlNode) -> Result<bool, PolicyError> {
     node.get("allow").and_then(|v| v.as_bool()).ok_or_else(|| {
-        PolicyError::KdlParse(
-            "'inbound' node in network must have allow=#true or allow=#false".into(),
-        )
+        PolicyError::KdlParse(format!(
+            "'{}' node in network must have allow=#true or allow=#false",
+            node.name().value()
+        ))
     })
 }
 
@@ -761,7 +780,7 @@ fn parse_network_rule_node(
 /// `proto=`/`port=` grammar is the defaults-level one; qualifiers ride
 /// in `egress_rules` so a tool block round-trips through emit intact.
 ///
-/// Version 4 adds `inbound`, the `argument` property, and a bare
+/// Version 4 adds `inbound`, `system-certificate-check`, the `argument` property, and a bare
 /// `allow host="*"` that means every destination, protocol and port.
 pub(crate) fn parse_tool_network(
     doc: &KdlDocument,
@@ -770,6 +789,8 @@ pub(crate) fn parse_tool_network(
     let isolated = version >= ISOLATION_VERSION;
     let mut scoped = Vec::new();
     let mut inbound = None;
+    let mut system_certificate_check = None;
+    let mut certificate_check_seen = false;
     let mut allowed_hosts = Vec::new();
     let mut allowed_cidrs = Vec::new();
     let mut denied_hosts = Vec::new();
@@ -821,6 +842,13 @@ pub(crate) fn parse_tool_network(
                     ));
                 }
                 inbound = Some(parse_inbound_node(node, version)?);
+                continue;
+            }
+            CERTIFICATE_CHECK if isolated => {
+                system_certificate_check = Some(parse_certificate_check_node(
+                    node,
+                    &mut certificate_check_seen,
+                )?);
                 continue;
             }
             _ => {
@@ -888,6 +916,7 @@ pub(crate) fn parse_tool_network(
         allow_specified,
         scoped,
         inbound,
+        system_certificate_check,
     })
 }
 
@@ -1069,6 +1098,8 @@ pub(crate) fn parse_network_rules(
     let mut deny_all = true;
     let mut inbound = crate::policy::InboundPolicy::default();
     let mut inbound_seen = false;
+    let mut system_certificate_check = false;
+    let mut certificate_check_seen = false;
 
     for node in doc.nodes() {
         let name = node.name().to_string();
@@ -1145,9 +1176,18 @@ pub(crate) fn parse_network_rules(
                 inbound_seen = true;
                 inbound.allow_listen = parse_inbound_node(node, version)?;
             }
+            CERTIFICATE_CHECK => {
+                if version < 3 {
+                    return Err(PolicyError::KdlParse(format!(
+                        "'{CERTIFICATE_CHECK}' in 'defaults.network' requires 'policy version=3'"
+                    )));
+                }
+                system_certificate_check =
+                    parse_certificate_check_node(node, &mut certificate_check_seen)?;
+            }
             _ => {
                 return Err(PolicyError::KdlParse(format!(
-                    "unexpected node '{name}' in network block; expected 'allow', 'deny', 'nat64', or 'inbound'"
+                    "unexpected node '{name}' in network block; expected 'allow', 'deny', 'nat64', 'inbound', or '{CERTIFICATE_CHECK}'"
                 )));
             }
         }
@@ -1178,7 +1218,11 @@ pub(crate) fn parse_network_rules(
     outbound.trusted_nat64_prefixes().map_err(|e| {
         PolicyError::KdlParse(format!("invalid 'nat64' prefix in defaults.network: {e}"))
     })?;
-    Ok(NetworkPolicy { outbound, inbound })
+    Ok(NetworkPolicy {
+        outbound,
+        inbound,
+        system_certificate_check,
+    })
 }
 
 /// Parse the `opaque` children of a tool's `arguments` block into the

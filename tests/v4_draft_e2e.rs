@@ -49,7 +49,7 @@ impl Server {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn path(&self, name: &str) -> String {
         common::policy_path_str(&self.root.join(name))
     }
@@ -135,12 +135,13 @@ fn the_draft_gives_each_tool_only_what_its_code_shows() {
 }
 
 /// Live discovery, the edits as the draft words them, then `run`.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn the_server_runs_once_the_edits_in_the_draft_are_made() {
     use std::io::Write as _;
     use std::process::Stdio;
 
+    #[cfg(target_os = "linux")]
     if !common::native_boundary_or_skip() {
         return;
     }

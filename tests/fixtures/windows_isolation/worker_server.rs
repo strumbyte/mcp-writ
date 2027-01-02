@@ -41,7 +41,8 @@
 //!                Windows), and wait for an answer (Linux)
 //!   exchange     ask the name server at this address and port over UDP, and
 //!                wait for its answer (Windows)
-//!   lookup       look up this name, which has a port too (Linux, Windows)
+//!   lookup       look up this name, which has a port too
+//!   service      find the service of the system with this name (macOS)
 //!   query        the same by asking the name servers themselves (Windows)
 //!   pid          the ID of this process
 //!   exit         end at once
@@ -141,8 +142,9 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
         "exchange" => said(exchange(value)),
         #[cfg(windows)]
         "query" => query(value),
-        #[cfg(any(target_os = "linux", windows))]
         "lookup" => said(std::net::ToSocketAddrs::to_socket_addrs(value)),
+        #[cfg(target_os = "macos")]
+        "service" => service(value),
         "pid" => std::process::id().to_string(),
         "exit" => std::process::exit(3),
         _ => "ok".into(),
@@ -460,6 +462,23 @@ fn datagram(address: &str) -> String {
             socket => sendto(socket, b"!".as_ptr(), 1, 0, to.as_ptr(), 16) as i32,
         }
     })
+}
+
+/// Whoever finds a service can send it messages.
+#[cfg(target_os = "macos")]
+fn service(name: &str) -> String {
+    extern "C" {
+        static bootstrap_port: u32;
+        fn bootstrap_look_up(from: u32, name: *const i8, found: *mut u32) -> i32;
+    }
+    let name = std::ffi::CString::new(name).expect("a name");
+    // SAFETY: the system sets the port before `main`; the name ends with a
+    // zero, and `found` is writable. The port ends with this process.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    match unsafe { bootstrap_look_up(bootstrap_port, name.as_ptr().cast(), &mut 0) } {
+        0 => "ok".into(),
+        status => format!("status {status}"),
+    }
 }
 
 #[cfg(target_os = "macos")]

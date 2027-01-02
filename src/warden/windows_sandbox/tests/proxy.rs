@@ -77,7 +77,10 @@ async fn what_cannot_be_kept_behind_the_proxy_does_not_start() {
         assert_eq!(err.stage, WinStage::PolicyCheck);
         err.source.to_string()
     };
-    let reason = refused(&mut Session::default());
+    let reason = {
+        let _env = crate::warden::lock_process_env();
+        refused(&mut Session::default())
+    };
     assert!(reason.contains("only for a server that 'run'"), "{reason}");
     let _lpac = enable_lpac_for_test();
     let reason = refused(&mut session());
@@ -104,6 +107,8 @@ async fn a_process_behind_a_proxy_has_no_other_way_out() {
     crate::testutil::compile_windows_fixture("windows_isolation/worker_server.rs", &image);
     let start = |mut policy: Policy, session: &mut Session| {
         policy.fs.executable = vec![image.to_string_lossy().into_owned()];
+        // Other tests turn LPAC on for a while, which refuses a proxy.
+        let _env = crate::warden::lock_process_env();
         spawn_sandboxed_in(
             &policy,
             Some(&image),

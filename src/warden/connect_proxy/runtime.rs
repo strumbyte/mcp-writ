@@ -469,17 +469,22 @@ mod tests {
         let [open, closed] = [answering(loopback).await, answering(loopback).await];
         let audit = AuditLogger::to_tracing();
         let port = open.port();
-        for (named, denied, way, reached) in [
-            ("localhost", None, Way::Everywhere, true),
-            ("127.0.0.1", None, Way::Everywhere, true),
-            ("localhost", None, Way::Outward, false),
-            ("127.0.0.1", None, Way::Outward, false),
-            ("localhost", Some("127.0.0.1"), Way::Everywhere, false),
-            ("localhost", Some("localhost"), Way::Everywhere, false),
+        let (tcp, udp) = (EgressProto::Tcp, EgressProto::Udp);
+        for (named, proto, denied, way, reached) in [
+            ("localhost", tcp, None, Way::Everywhere, true),
+            ("127.0.0.1", tcp, None, Way::Everywhere, true),
+            // A connection is TCP, which these do not allow.
+            ("localhost", udp, None, Way::Everywhere, false),
+            ("127.0.0.1", udp, None, Way::Everywhere, false),
+            ("localhost", tcp, None, Way::Outward, false),
+            ("127.0.0.1", tcp, None, Way::Outward, false),
+            ("localhost", tcp, Some("127.0.0.1"), Way::Everywhere, false),
+            ("localhost", tcp, Some("localhost"), Way::Everywhere, false),
         ] {
             let mut policy = only_to(loopback, port);
             let outbound = &mut policy.network.outbound;
             outbound.egress_rules[0].dest = EgressDest::Host(named.into());
+            outbound.egress_rules[0].proto = proto;
             if let Some(denied) = denied {
                 outbound.egress_rules.push(EgressRule {
                     allow: false,
@@ -491,7 +496,7 @@ mod tests {
             }
             let listeners = vec![listen_here().unwrap()];
             let (proxy, _runtime) = start(&policy, ctx(&audit, "b"), listeners, way).unwrap();
-            let case = format!("{named}, but {denied:?}");
+            let case = format!("{named} {proto:?}, but {denied:?}");
             let by_name = |port: u16| format!("localhost:{port}");
             for (dest, reached) in [
                 (open.to_string(), reached),

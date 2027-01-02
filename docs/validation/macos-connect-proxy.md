@@ -35,6 +35,7 @@ express natively — was settled by loading probe profiles:
 | `(remote udp "localhost:PORT")` | accepted — datagrams reach a loopback listener (verified with a python sender/receiver pair; an earlier "drop" was a listener-startup race) |
 | `(local udp "localhost:*")` | accepted — UDP inbound can be pinned to loopback sources |
 | `com.apple.mDNSResponder` denied | `getaddrinfo` dies silently inside the sandbox (`dscacheutil` returns nothing) — proxy mode relies on this |
+| `com.apple.trustd`, `com.apple.trustd.agent` allowed, all outbound denied | **a way out** (macOS 27.3.1, 2027-01-03): `SecTrustEvaluateWithError` on a public leaf certificate without its issuer succeeds, and fails with fetching forbidden, before and after — so `trustd` fetched the `CA Issuers` URL of the certificate for the sandboxed process. It fetched nothing from loopback or LAN addresses, with or without a sandbox. Denied: `OSStatus -26276`; Go 1.25 and pip's `truststore` then verify no server, while Node.js, Python's `ssl`, `/usr/bin/curl` and git do. Both profiles therefore allow the two services only with open egress or with `system-certificate-check allow=#true`, which Go needs: under `run` and `macos-proxy-run`, Go 1.25 reached its allowed host with the setting and failed with -26276 without it |
 | UDP `dig` under filtered outbound | needs `network-inbound` for the reply path — irrelevant here: proxy mode denies UDP outright instead |
 
 ## What was exercised

@@ -25,8 +25,9 @@ pub(crate) use isolation::{
     parse_runtime_process, parse_server_isolation, parse_tool_worker, startup_block,
 };
 pub(crate) use leaves::{
-    parse_fs_allows, parse_network_rules, parse_process_exec_allowed, parse_syscall_allows,
-    parse_tool_arguments_node, parse_tool_fs, parse_tool_network, parse_tool_syscalls,
+    CERTIFICATE_CHECK, parse_fs_allows, parse_network_rules, parse_process_exec_allowed,
+    parse_syscall_allows, parse_tool_arguments_node, parse_tool_fs, parse_tool_network,
+    parse_tool_syscalls,
 };
 pub(crate) use mcp_rules::parse_server_mcp_rules;
 pub(crate) use servers::{
@@ -674,6 +675,7 @@ pub(crate) fn defaults_to_layer(defaults: &Defaults, version: u32) -> PolicyLaye
             allow_specified: net_allow_specified,
             scoped: Vec::new(),
             inbound: None,
+            system_certificate_check: None,
         })
     } else {
         None

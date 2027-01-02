@@ -275,12 +275,16 @@ pub(crate) fn os_limitations(
          unobserved."
             .to_string(),
     );
+    let proxied =
+        crate::policy::isolation::network::proxied(policy, crate::execution::TargetOs::MacOs);
     if policy.uses_isolation() {
         out.push(super::super::macos_sandbox::EXECUTE_NOT_SEPARATE.to_string());
-        if crate::policy::isolation::network::proxied(policy, crate::execution::TargetOs::MacOs) {
+        if proxied {
             out.push(CONNECT_PROXY_LIMITS.to_string());
         }
     }
+    let certificates = super::super::macos_sandbox::certificate_check_limit(policy, proxied);
+    out.extend(certificates.map(str::to_string));
 }
 
 /// Per-layer egress disposition under sandbox-exec — the strings live

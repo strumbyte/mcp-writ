@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::policy::isolation::plan::CERTIFICATE_CHECKS;
 use crate::policy::provenance::{LoadWarning, LoadWarningKind};
 use crate::policy::{Policy, ToolPolicy, TrajectoryRule};
 
@@ -15,7 +16,8 @@ use crate::policy::{Policy, ToolPolicy, TrajectoryRule};
 /// #false`, `sandbox allow_degraded=#true`, `sandbox
 /// require_lifetime_boundary` dropped back off, `secret-overlay #false`,
 /// an open `allow host="*"` outbound posture, an `inbound` listener
-/// grant, or a relaxed `environment` restriction. The same applies to
+/// grant, a `system-certificate-check` grant, or a relaxed `environment`
+/// restriction. The same applies to
 /// an extending file's own declarations, which the operator reviewing
 /// the parent policy cannot see. Each weakening is surfaced once —
 /// deferred and re-validated against the final merged policy (see
@@ -33,6 +35,7 @@ pub(in crate::policy::kdl_inherit) struct SecurityPosture {
     secret_overlay: bool,
     deny_all_others: bool,
     allow_listen: bool,
+    system_certificate_check: bool,
     environment_restrict: bool,
     environment_allowed: Vec<String>,
     isolation: Openings,
@@ -43,11 +46,17 @@ pub(in crate::policy::kdl_inherit) struct SecurityPosture {
 pub(in crate::policy::kdl_inherit) enum Opening {
     AnyDestination,
     Listen,
+    CertificateCheck,
     ChildProcesses,
 }
 
 impl Opening {
-    const ALL: [Self; 3] = [Self::AnyDestination, Self::Listen, Self::ChildProcesses];
+    const ALL: [Self; 4] = [
+        Self::AnyDestination,
+        Self::Listen,
+        Self::CertificateCheck,
+        Self::ChildProcesses,
+    ];
 
     /// Whether every worker of `server` has it from `runtime`.
     fn in_runtime(self, policy: &Policy, server: Option<&str>) -> bool {
@@ -55,6 +64,7 @@ impl Opening {
         match self {
             Self::AnyDestination => !runtime.network.outbound.deny_all_others,
             Self::Listen => runtime.network.inbound.allow_listen,
+            Self::CertificateCheck => runtime.network.system_certificate_check,
             Self::ChildProcesses => runtime.process,
         }
     }
@@ -68,6 +78,7 @@ impl Opening {
             .is_some_and(|own| match self {
                 Self::AnyDestination => own.open_egress == Some(true),
                 Self::Listen => own.inbound == Some(true),
+                Self::CertificateCheck => own.system_certificate_check == Some(true),
                 Self::ChildProcesses => own.process == Some(true),
             })
     }
@@ -82,6 +93,10 @@ impl Opening {
                     .network
                     .as_ref()
                     .is_some_and(|n| n.inbound == Some(true)),
+                Self::CertificateCheck => tool
+                    .network
+                    .as_ref()
+                    .is_some_and(|n| n.system_certificate_check == Some(true)),
                 Self::ChildProcesses => tool.process_exec_allowed,
             }
     }
@@ -90,6 +105,7 @@ impl Opening {
         match self {
             Self::AnyDestination => "connect to any destination",
             Self::Listen => "accept connections",
+            Self::CertificateCheck => CERTIFICATE_CHECKS,
             Self::ChildProcesses => "start child processes",
         }
     }
@@ -127,6 +143,7 @@ impl Openings {
             top_level: have(&|o| match o {
                 Opening::AnyDestination => !policy.network.outbound.deny_all_others,
                 Opening::Listen => policy.network.inbound.allow_listen,
+                Opening::CertificateCheck => policy.network.system_certificate_check,
                 Opening::ChildProcesses => policy.runtime_process == Some(true),
             }),
             tools: policy
@@ -196,6 +213,7 @@ impl SecurityPosture {
             secret_overlay: policy.fs.secret_overlay,
             deny_all_others: policy.network.outbound.deny_all_others,
             allow_listen: policy.network.inbound.allow_listen,
+            system_certificate_check: policy.network.system_certificate_check,
             environment_restrict: policy.environment.restrict,
             environment_allowed: policy.environment.allowed.clone(),
             isolation: Openings::capture(policy),
@@ -246,6 +264,9 @@ impl SecurityPosture {
         if !self.allow_listen && after.network.inbound.allow_listen {
             weakened.push(WeakenedPosture::InboundListen);
         }
+        if !self.system_certificate_check && after.network.system_certificate_check {
+            weakened.push(WeakenedPosture::SystemCertificateCheck);
+        }
         if self.environment_restrict && !after.environment.restrict {
             weakened.push(WeakenedPosture::EnvironmentRestrict);
         } else if self.environment_restrict
@@ -293,6 +314,8 @@ pub(in crate::policy::kdl_inherit) enum WeakenedPosture {
     OutboundPosture,
     /// `inbound allow=#true` granted where none was.
     InboundListen,
+    /// `system-certificate-check allow=#true` granted where none was.
+    SystemCertificateCheck,
     /// `environment` restriction lifted via `inherit-parent`.
     EnvironmentRestrict,
     /// `environment` allow list widened — the payload is the previous
@@ -352,6 +375,10 @@ impl WeakenedPosture {
                 .then(|| "opens the outbound posture to 'allow host=\"*\"'".to_string()),
             Self::InboundListen => (policy.network.inbound.allow_listen)
                 .then(|| "grants 'inbound allow=#true' listeners".to_string()),
+            Self::SystemCertificateCheck => policy
+                .network
+                .system_certificate_check
+                .then(|| "grants 'system-certificate-check allow=#true'".to_string()),
             Self::EnvironmentRestrict => (!policy.environment.restrict).then(|| {
                 "lifts 'defaults.environment' restriction via 'inherit-parent'".to_string()
             }),

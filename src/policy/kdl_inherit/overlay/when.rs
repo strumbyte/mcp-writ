@@ -5,14 +5,14 @@ use kdl::KdlDocument;
 
 use crate::error::PolicyError;
 use crate::policy::kdl_parse::{
-    Defaults, SchemaFileScope, check_none_needs_replace, defaults_to_layer, parse_deputy_node,
-    parse_environment_node, parse_fs_allows, parse_logging_fail_closed, parse_network_rules,
-    parse_process_exec_allowed, parse_replace_flag, parse_runtime_process, parse_server_hashes,
-    parse_server_isolation, parse_server_mcp_rules, parse_servers, parse_syscall_allows,
-    parse_tool_arguments_node, parse_tool_fs, parse_tool_network, parse_tool_syscalls,
-    parse_tool_worker, parse_tools_list_hashes, parse_trajectory, resolve_tool_args_schema,
-    resolve_tool_profile_names, startup_block, unique_child, validate_logging_level,
-    validate_tool_shape_v2,
+    CERTIFICATE_CHECK, Defaults, SchemaFileScope, check_none_needs_replace, defaults_to_layer,
+    parse_deputy_node, parse_environment_node, parse_fs_allows, parse_logging_fail_closed,
+    parse_network_rules, parse_process_exec_allowed, parse_replace_flag, parse_runtime_process,
+    parse_server_hashes, parse_server_isolation, parse_server_mcp_rules, parse_servers,
+    parse_syscall_allows, parse_tool_arguments_node, parse_tool_fs, parse_tool_network,
+    parse_tool_syscalls, parse_tool_worker, parse_tools_list_hashes, parse_trajectory,
+    resolve_tool_args_schema, resolve_tool_profile_names, startup_block, unique_child,
+    validate_logging_level, validate_tool_shape_v2,
 };
 use crate::policy::merge::PolicyLayer;
 use crate::policy::provenance::Provenance;
@@ -440,6 +440,10 @@ fn apply_overrides_from_doc(
                 // grant — the warning is evaluated on the load's
                 // final merged state.
                 pending.push_inbound(path);
+            }
+            if net_children.get(CERTIFICATE_CHECK).is_some() {
+                policy.network.system_certificate_check = net.system_certificate_check;
+                prov.set("defaults.network.system-certificate-check", path, line);
             }
             crate::policy::sort_egress_rules(&mut policy.network.outbound.egress_rules);
             {

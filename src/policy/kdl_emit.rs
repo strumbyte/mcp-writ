@@ -114,7 +114,8 @@ fn emit_startup_network(out: &mut String, network: &crate::policy::NetworkPolicy
         || !network.outbound.deny_all_others
         || !network.outbound.egress_rules.is_empty()
         || !network.outbound.nat64_prefixes.is_empty()
-        || network.inbound.allow_listen;
+        || network.inbound.allow_listen
+        || network.system_certificate_check;
     if has_net {
         out.push_str(&format!("{indent}network {{\n"));
         for prefix in &network.outbound.nat64_prefixes {
@@ -144,6 +145,11 @@ fn emit_startup_network(out: &mut String, network: &crate::policy::NetworkPolicy
         }
         if network.inbound.allow_listen {
             out.push_str(&format!("{indent}    inbound allow=#true\n"));
+        }
+        if network.system_certificate_check {
+            out.push_str(&format!(
+                "{indent}    system-certificate-check allow=#true\n"
+            ));
         }
         out.push_str(&format!("{indent}}}\n"));
     }
@@ -180,6 +186,7 @@ fn emit_server_isolation(out: &mut String, entry: &crate::policy::isolation::Ser
         || runtime.network_alone
         || runtime.open_egress.is_some()
         || runtime.inbound.is_some()
+        || runtime.system_certificate_check.is_some()
     {
         crate::policy::sort_egress_rules(&mut rules);
         let replace = if runtime.network_alone {
@@ -197,6 +204,11 @@ fn emit_server_isolation(out: &mut String, entry: &crate::policy::isolation::Ser
         }
         if let Some(listen) = runtime.inbound {
             out.push_str(&format!("            inbound allow=#{listen}\n"));
+        }
+        if let Some(check) = runtime.system_certificate_check {
+            out.push_str(&format!(
+                "            system-certificate-check allow=#{check}\n"
+            ));
         }
         out.push_str("        }\n");
     }
@@ -607,6 +619,11 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
                     if let Some(listen) = net.inbound {
                         tool_line.push_str(&format!("            inbound allow=#{listen}\n"));
                     }
+                    if let Some(check) = net.system_certificate_check {
+                        tool_line.push_str(&format!(
+                            "            system-certificate-check allow=#{check}\n"
+                        ));
+                    }
                     tool_line.push_str("        }\n");
                 }
                 if tool.process_explicit {
@@ -898,6 +915,7 @@ fn normalized_for_export(policy: &Policy) -> Policy {
                 && !net.allow_specified
                 && net.scoped.is_empty()
                 && net.inbound.is_none()
+                && net.system_certificate_check.is_none()
             {
                 tool.network = None;
             }

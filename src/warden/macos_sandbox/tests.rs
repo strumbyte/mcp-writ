@@ -330,8 +330,8 @@ fn test_sbpl_contains_tmp_paths() {
 #[test]
 fn test_sbpl_contains_mach_services() {
     let mut policy = default_policy();
-    // The resolver lookup belongs only to an open outbound posture;
-    // the base services are posture-independent.
+    // The resolver and trustd connect for whoever asks them, so they belong
+    // to a posture that may; the base services are posture-independent.
     policy.network.outbound.deny_all_others = false;
     let sbpl = generate_sbpl(&policy).unwrap();
     assert!(sbpl.contains("com.apple.system.logger"));
@@ -1798,6 +1798,47 @@ fn test_sbpl_network_deny_all_no_allowed() {
         !sbpl.contains("com.apple.mDNSResponder"),
         "deny-all egress must not leave an unmediated DNS channel open"
     );
+    assert!(
+        !sbpl.contains("trustd"),
+        "nor have trustd fetch the URLs of a certificate"
+    );
+}
+
+#[test]
+fn a_process_with_limited_destinations_needs_the_setting_for_certificates() {
+    let trustd = |policy: &Policy, proxied: bool| {
+        let (sbpl, _) = if proxied {
+            proxy_sbpl(policy)
+        } else {
+            sbpl_profile(policy, "/private/tmp/mcp-writ-proxy-test", &[]).unwrap()
+        };
+        let services = ["com.apple.trustd\"", "com.apple.trustd.agent\""];
+        let found = services.map(|name| sbpl.contains(name));
+        assert_eq!(found[0], found[1], "{sbpl}");
+        found[0]
+    };
+    let mut policy = default_policy();
+    for (check, open, proxied, reached, told) in [
+        // Ports of this machine at most, which can speak HTTPS too.
+        (false, false, false, false, Some("verify no server")),
+        (false, false, true, false, Some("verify no server")),
+        // Every destination, so nothing is got around.
+        (false, true, false, true, None),
+        (true, true, false, true, None),
+        // `allow host="*"` beside a deny.
+        (false, true, true, false, Some("verify no server")),
+        (true, true, true, true, Some("opens a way around")),
+        (true, false, true, true, Some("opens a way around")),
+        (true, false, false, true, Some("opens a way around")),
+    ] {
+        policy.network.system_certificate_check = check;
+        policy.network.outbound.deny_all_others = !open;
+        let case = format!("check {check}, open {open}, proxied {proxied}");
+        assert_eq!(trustd(&policy, proxied), reached, "{case}");
+        let limit = certificate_check_limit(&policy, proxied);
+        assert_eq!(limit.is_some(), told.is_some(), "{case}: {limit:?}");
+        assert!(limit.unwrap_or("").contains(told.unwrap_or("")), "{case}");
+    }
 }
 
 #[test]
@@ -1972,6 +2013,7 @@ fn test_proxy_mode_pins_outbound_to_proxy_port() {
     assert!(!sbpl.contains("network-bind"));
     assert!(!sbpl.contains("network-inbound"));
     assert!(!sbpl.contains("mDNSResponder"));
+    assert!(!sbpl.contains("trustd"));
     let proxy_grant = grants
         .iter()
         .find(|g| matches!(&g.subject, GrantSubject::Rule { kind, .. } if *kind == "connect_proxy"))
@@ -2158,6 +2200,7 @@ fn test_native_mode_unchanged_under_egress_split() {
     assert!(sbpl.contains("(allow network-outbound (remote tcp \"localhost:443\"))"));
     assert!(!sbpl.contains("localhost:18099"));
     assert!(!sbpl.contains("mDNSResponder"));
+    assert!(!sbpl.contains("trustd"));
     assert!(grants.iter().all(
         |g| !matches!(&g.subject, GrantSubject::Rule { kind, .. } if *kind == "connect_proxy")
     ));

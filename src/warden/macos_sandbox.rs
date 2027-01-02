@@ -275,6 +275,21 @@ const NO_FOLDER_CLONES: &str = "(deny file-clone (vnode-type DIRECTORY))\n";
 pub(crate) const EXECUTE_NOT_SEPARATE: &str = "macOS does not keep programs in ranges allowed \
      with mode=\"read\" or mode=\"write\" from being started";
 
+/// What a process without every destination has to live with, depending on
+/// whether `policy` lets macOS check certificates for it.
+pub(crate) fn certificate_check_limit(policy: &Policy, proxied: bool) -> Option<&'static str> {
+    let limited = proxied || policy.network.outbound.deny_all_others;
+    limited.then_some(if policy.network.system_certificate_check {
+        "'system-certificate-check' opens a way around the allowed destinations: to \
+         verify a certificate, macOS fetches what the URLs in it name, from any web server \
+         and for any program that asks"
+    } else {
+        "programs that have macOS check certificates, such as those written in Go, verify \
+         no server, so their HTTPS connections fail; 'system-certificate-check allow=#true' \
+         in 'network' lets them, and opens a way around the allowed destinations"
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Workload code-map derivation
 //
@@ -910,8 +925,8 @@ pub fn generate_sbpl_for_spawn(
 /// `Native` is the direct-egress behavior: under `deny_all_others` only
 /// `localhost:port` entries extracted from `allow host=` rules emit
 /// remote-TCP allows, everything else is kernel-denied, and the OS
-/// resolver stays denied because unmediated DNS is itself an egress
-/// channel; without it the profile grants unrestricted
+/// resolver and trustd stay denied because both connect for whoever asks
+/// them (`system-certificate-check` opens trustd); without it the profile grants unrestricted
 /// `network-outbound` (+ `network-bind` when `allow_listen` is set) and
 /// keeps the mDNSResponder lookup needed by ordinary resolution.
 /// `ConnectProxy` is for `macos-proxy-run`, and for a version 4 process with
@@ -922,7 +937,8 @@ pub fn generate_sbpl_for_spawn(
 /// `deny_all_others` never widens to unrestricted outbound and the OS
 /// resolver (mDNSResponder) is not granted at all either (an OS-resolved
 /// name could reach an external DNS server the policy never judged —
-/// resolution is the proxy's job).
+/// resolution is the proxy's job). trustd is such a way out too, so it takes
+/// `system-certificate-check` here as well.
 pub(crate) enum EgressProfile {
     Native,
     ConnectProxy {
@@ -1357,8 +1373,6 @@ pub(super) fn sbpl_profile_for_spawn(
         "com.apple.system.logger",
         "com.apple.system.opendirectoryd.libinfo",
         "com.apple.system.DirectoryService.libinfo_v1",
-        "com.apple.trustd",
-        "com.apple.trustd.agent",
         "com.apple.cfprefsd.daemon",
         "com.apple.cfprefsd.agent",
         "com.apple.logd",
@@ -2225,7 +2239,8 @@ pub(super) fn sbpl_profile_for_spawn(
     // so `getaddrinfo` fails closed rather than punching a DNS-shaped
     // hole through the denied outbound posture. Open native egress keeps
     // the lookup because ordinary resolution is part of that posture.
-    if !proxied && !policy.network.outbound.deny_all_others {
+    let every_destination = !proxied && !policy.network.outbound.deny_all_others;
+    if every_destination {
         emit_rule(
             &mut p,
             &mut grants,
@@ -2234,6 +2249,25 @@ pub(super) fn sbpl_profile_for_spawn(
             "com.apple.mDNSResponder",
             GrantOrigin::OsImplementation,
         );
+    }
+
+    // --- Certificates ---
+    // To verify a certificate, trustd fetches what its URLs name, and a
+    // process can write any URL into a certificate of its own. So whoever
+    // reaches trustd also reaches every web server. That is nothing new for
+    // a process with every destination. For any other the policy has to say
+    // so: Go, for one, verifies no certificate without trustd.
+    if every_destination || policy.network.system_certificate_check {
+        for service in ["com.apple.trustd", "com.apple.trustd.agent"] {
+            emit_rule(
+                &mut p,
+                &mut grants,
+                &format!("mach-lookup (global-name \"{service}\")"),
+                "mach_lookup",
+                service,
+                GrantOrigin::OsImplementation,
+            );
+        }
     }
 
     // The seatbelt compiler stalls — `sandbox-exec` hangs forever with
