@@ -1836,7 +1836,7 @@ fn a_process_with_limited_destinations_needs_the_setting_for_certificates() {
         let case = format!("check {check}, open {open}, proxied {proxied}");
         assert_eq!(trustd(&policy, proxied), reached, "{case}");
         let limit = certificate_check_limit(&policy, proxied);
-        assert_eq!(limit.is_some(), told.is_some(), "{case}: {limit:?}");
+        assert_eq!(limit.is_some(), told.is_some(), "{case}");
         assert!(limit.unwrap_or("").contains(told.unwrap_or("")), "{case}");
     }
 }

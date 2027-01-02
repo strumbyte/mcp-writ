@@ -478,7 +478,9 @@ fn layer_entry_count(layer: &PolicyLayer) -> usize {
             + net.denied_hosts.len()
             + net.denied_cidrs.len()
             + net.egress_rules.len()
-            + net.scoped.len();
+            + net.scoped.len()
+            + usize::from(net.inbound.is_some())
+            + usize::from(net.system_certificate_check.is_some());
     }
     n
 }

@@ -586,7 +586,7 @@ server "files" {
 | `argument="source"` on a tool's `allow`/`deny` | The rule applies to that argument only. An argument with its own `allow` uses no unnamed `allow` |
 | `argument=#false` on a tool's `allow` | The process needs it, no argument may name it |
 | tool `network { inbound allow=#true }`, `process { allow }` | Accepting connections and starting child processes, both refused unless declared |
-| `network { system-certificate-check allow=#true }` on a tool or in `runtime` | On macOS, lets programs have the system check certificates although their destinations are limited. Programs in Go and `pip` need it. It opens a way around the limit (see below). No effect on other systems |
+| `network { system-certificate-check allow=#true }` on a tool or in `runtime` | On macOS, lets programs have the system check certificates although their destinations are limited. Programs in Go and `pip` need it. It opens a way around the limit (see below). On other systems it changes no check, but tools with and without it still get different workers |
 
 Without `process { allow }` in `runtime` or in a tool of the same worker, the server cannot start child processes. Threads work. Where they are allowed, child processes have the same limits as the server. Keep in mind:
 

@@ -83,6 +83,13 @@ struct Authority {
     process: bool,
 }
 
+impl Authority {
+    /// Whether every destination is open, without exceptions.
+    fn reaches_everything(&self) -> bool {
+        self.open_egress && self.denied_hosts.is_empty() && self.denied_cidrs.is_empty()
+    }
+}
+
 /// An [`Authority`] reduced to what decides the grouping: redundant
 /// entries are gone and spellings are normalized without following links,
 /// so the same policy gives the same workers on every machine.
@@ -659,6 +666,8 @@ fn authority(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Authority {
         // Socket paths stay: an open network does not include them.
         out.rules.retain(|r| matches!(r.dest, EgressDest::Unix(_)));
     }
+    // Nothing is left to get around, so macOS checks certificates anyway.
+    out.system_certificate_check &= !out.reaches_everything();
     crate::policy::sort_egress_rules(&mut out.rules);
     out
 }
@@ -864,12 +873,12 @@ fn authority_covers(outer: &Authority, inner: &Authority, os: TargetOs) -> bool 
     // Without a deny, macOS opens the network as a whole, and the proxy on
     // Windows all but this machine: private addresses are open on both, see
     // `IpLayerEvaluator::with_private_addresses`.
-    let whole = outer.denied_hosts.is_empty() && outer.denied_cidrs.is_empty();
+    let whole = outer.reaches_everything();
     let apart = |rule: &EgressRule| {
         matches!(rule.dest, EgressDest::Unix(_)) || (os == TargetOs::Windows && is_local_port(rule))
     };
     let reaches = |rule: &EgressRule| {
-        (outer.open_egress && whole && !apart(rule))
+        (whole && !apart(rule))
             || outer
                 .rules
                 .iter()
@@ -887,7 +896,7 @@ fn authority_covers(outer: &Authority, inner: &Authority, os: TargetOs) -> bool 
         && inner.rules.iter().all(reaches)
         && !outer_denies.any(|d| inner_allows(&d))
         && (outer.inbound || !inner.inbound)
-        && (outer.system_certificate_check || !inner.system_certificate_check);
+        && (outer.system_certificate_check || whole || !inner.system_certificate_check);
     files && network && (outer.process || !inner.process)
 }
 

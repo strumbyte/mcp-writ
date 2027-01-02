@@ -1420,6 +1420,35 @@ fn a_certificate_check_goes_where_it_is_declared() {
             "{label}: {found:?}"
         );
     }
+    // A process that reaches everything has certificates checked in any case:
+    // the setting neither sets it apart nor keeps it from covering another.
+    let open = "allow host=\"*\"";
+    for (label, a, b, expected) in [
+        (
+            "check_open",
+            open.to_string(),
+            format!("{open}; {CHECK}"),
+            &[("a+b", false)][..],
+        ),
+        (
+            "check_covered",
+            open.to_string(),
+            format!("allow host=\"a.test\" port=443; {CHECK}"),
+            &[("b", true), ("a", false)],
+        ),
+        (
+            "check_except",
+            format!("{open}; deny host=\"c.test\""),
+            format!("{open}; deny host=\"c.test\"; {CHECK}"),
+            &[("a", false), ("b", true)],
+        ),
+    ] {
+        let text = format!(
+            "policy version=4\nserver \"s\" {{ workers \"split\"\ntool \"a\" {{ network {{ {a} }} \
+             }}\ntool \"b\" {{ network {{ {b} }} }} }}\n"
+        );
+        assert_eq!(workers(label, &text), found(expected), "{label}");
+    }
     // Version 3, which `macos-proxy-run` serves, has it in `defaults`.
     let root = dir("check_layers");
     let base = format!("policy version=3\ndefaults {{ network {{ {CHECK} }} }}\n");
