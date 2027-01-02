@@ -100,7 +100,7 @@ try {
             Write-Output ("[{0}] {1,-7} {2} left the machine: {3} (without AppContainer: {4})" -f $question, $verdict, $name, $contained, $control)
         }
         Write-Output 'From the record:'
-        $text -split "`r?`n" | Where-Object { $_ -match '192\.0\.2\.|mcpw-' } |
+        $text -split "`r?`n" | Where-Object { $_ -match '(> |>)192\.0\.2\.|mcpw-' } |
             Select-Object -First 30 | ForEach-Object { Write-Output "  $($_.Trim())" }
     }
 

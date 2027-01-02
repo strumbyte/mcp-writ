@@ -96,6 +96,7 @@ unsafe extern "system" {
         options: u32,
     ) -> i32;
     fn GetCurrentProcess() -> Handle;
+    fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     fn InitializeProcThreadAttributeList(
@@ -254,12 +255,19 @@ fn own_token(access: u32) -> Result<Owned, String> {
 
 /// The first number of what Windows tells about the token.
 fn token_number(token: Handle, class: i32) -> Result<u32, String> {
-    let mut data = vec![0_usize; 1024];
+    // Windows refuses a buffer that is larger than a value of fixed size, so
+    // it is asked for the size first.
     let mut needed = 0;
-    // SAFETY: the buffer has the size that is given.
-    check("GetTokenInformation", unsafe {
-        GetTokenInformation(token, class, data.as_mut_ptr().cast(), 8192, &mut needed)
-    })?;
+    // SAFETY: an empty buffer, and then one of the size that is given.
+    let data = unsafe {
+        GetTokenInformation(token, class, null_mut(), 0, &mut needed);
+        let mut data = vec![0_usize; (needed as usize).div_ceil(8).max(1)];
+        check(
+            "GetTokenInformation",
+            GetTokenInformation(token, class, data.as_mut_ptr().cast(), needed, &mut needed),
+        )?;
+        data
+    };
     Ok(data[0] as u32)
 }
 
@@ -282,6 +290,7 @@ fn inside(probes: &[String]) {
     {
         println!("{name}\t{result}");
     }
+    println!("END");
     let _ = std::io::stdout().flush();
     // Does not wait for those that are still stuck.
     std::process::exit(0);
@@ -609,7 +618,7 @@ impl Drop for Container {
 struct Child {
     process: Owned,
     stdin: Option<std::fs::File>,
-    stdout: BufReader<std::fs::File>,
+    stdout: Option<BufReader<std::fs::File>>,
 }
 
 impl Drop for Child {
@@ -731,7 +740,7 @@ fn start(
     let child = Child {
         process: Owned(made.process),
         stdin: Some(to_child),
-        stdout: BufReader::new(from_child),
+        stdout: Some(BufReader::new(from_child)),
     };
     let thread = Owned(made.thread);
     if let Some(library) = library {
@@ -783,20 +792,41 @@ fn probe(
         .chain(probes.iter().cloned())
         .collect();
     let mut child = start(folder, container, &arguments, inherit, library)?;
+    // Up to its last line, not until it is gone: a file on a machine that does
+    // not answer can hold it back for long. And not forever.
+    let (tell, told) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().expect("its stdout");
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            if tell.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let end = Instant::now() + PROBE_TIME * 2;
     let mut text = String::new();
-    child
-        .stdout
-        .read_to_string(&mut text)
-        .map_err(|e| format!("read: {e}"))?;
-    // SAFETY: a handle of this process.
-    unsafe { WaitForSingleObject(child.process.0, 5000) };
+    while let Ok(line) = told.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        if line.trim_end() == "END" {
+            break;
+        }
+        text.push_str(&line);
+        text.push('\n');
+    }
     let mut found: HashMap<String, String> = text
         .lines()
         .filter_map(|line| line.split_once('\t'))
         .map(|(name, result)| (name.to_string(), result.to_string()))
         .collect();
     if found.is_empty() {
-        return Err(format!("the program told nothing: {text:?}"));
+        let mut code = 0;
+        // SAFETY: a handle of this process, and room for one number.
+        unsafe {
+            WaitForSingleObject(child.process.0, 5000);
+            GetExitCodeProcess(child.process.0, &mut code);
+        }
+        return Err(format!(
+            "the program told nothing: {text:?}, exit code {code:#x}"
+        ));
     }
     for probe in probes {
         let name = probe.split('=').next().expect("name");
@@ -1046,6 +1076,8 @@ impl Door {
         let mut line = String::new();
         helper
             .stdout
+            .as_mut()
+            .expect("its stdout")
             .read_line(&mut line)
             .map_err(|e| format!("the helper: {e}"))?;
         let (socket, port) = line
@@ -1189,7 +1221,7 @@ impl Folder {
 impl Drop for Folder {
     fn drop(&mut self) {
         // A process that just ended can hold its file for a moment.
-        for _ in 0..20 {
+        for _ in 0..100 {
             if std::fs::remove_dir_all(&self.0).is_ok() {
                 return;
             }
@@ -1200,68 +1232,77 @@ impl Drop for Folder {
 }
 
 fn outside(say: &mut Verdicts, rehearsal: bool, share: Option<&str>) -> Result<(), String> {
-    let elevated = token_number(own_token(TOKEN_QUERY)?.0, TOKEN_ELEVATION)?;
-    say.say(
-        "8",
-        "INFO",
-        &format!("administrator rights: {}", elevated != 0),
-    );
+    let elevated = own_token(TOKEN_QUERY).and_then(|token| token_number(token.0, TOKEN_ELEVATION));
+    say.say("8", "INFO", &format!("administrator rights: {elevated:?}"));
     let lan = lan_address();
     let folder = Folder::new()?;
-    let library = folder.0.join("library.dll");
+    let folder_of_all = &folder.0;
 
     // First without AppContainer: what this machine lets through at all.
-    let control = try_places(&folder.0, None, lan, "control", share)?;
+    let control = try_places(folder_of_all, None, lan, "control", share)?;
     for (name, result) in &control.found {
-        println!(
-            "control {name}: {result}, arrived {}",
-            control.places.came(name)
-        );
+        let came = control.places.came(name);
+        println!("control {name}: {result}, arrived {came}");
     }
-    let marks = ["library=library|".to_string()];
-    let plain = probe(&folder.0, None, &marks, None, None)?;
-    let loaded = probe(&folder.0, None, &marks, None, Some(&library))?;
-    println!("control library: {plain:?}, {loaded:?}");
 
     let own = Container::new("a", rehearsal)?;
     let other = Container::new("b", rehearsal)?;
     folder.open_to(&own)?;
     folder.open_to(&other)?;
-    let pair = [&own, &other];
 
+    // What goes wrong in one part must not keep the others from running.
+    let parts = [
+        try_ways(say, folder_of_all, [&own, &other]),
+        judge_places(say, folder_of_all, &own, lan, share, &control),
+        try_library(say, folder_of_all, &own),
+    ];
+    for error in parts.into_iter().filter_map(Result::err) {
+        say.say("trial", "FAIL", &error);
+    }
+    Ok(())
+}
+
+/// Questions 1, 2 and 5.
+fn try_ways(say: &mut Verdicts, folder: &Path, pair: [&Container; 2]) -> Result<(), String> {
+    let own = pair[0];
     let v4 = IpAddr::from(Ipv4Addr::LOCALHOST);
     let doors = [
-        ("A, a lent token", Door::lent(&own, v4)),
+        ("A, a lent token", Door::lent(own, v4)),
         (
             "B, taken over from a helper",
-            Door::from_helper(&folder.0, &own, true),
+            Door::from_helper(folder, own, true),
         ),
         (
             "C, served by a helper",
-            Door::from_helper(&folder.0, &own, false),
+            Door::from_helper(folder, own, false),
         ),
     ];
     let mut reached = Vec::new();
     for (way, door) in doors {
-        if try_door(say, ["1", "2"], way, &folder.0, pair, door) {
+        if try_door(say, ["1", "2"], way, folder, pair, door) {
             reached.push(way);
         }
     }
-    say.judge(
-        "1",
-        !reached.is_empty(),
-        &format!("ways that work: {reached:?}"),
-    );
-    let v6 = Door::lent(&own, Ipv6Addr::LOCALHOST.into());
-    try_door(say, ["5", "5"], "A on ::1", &folder.0, pair, v6);
+    let text = format!("ways that work: {reached:?}");
+    say.judge("1", !reached.is_empty(), &text);
+    let v6 = Door::lent(own, Ipv6Addr::LOCALHOST.into());
+    try_door(say, ["5", "5"], "A on ::1", folder, pair, v6);
+    Ok(())
+}
 
-    let inside = try_places(&folder.0, Some(&own), lan, "contained", share)?;
-    let token = &inside.found["token"];
-    say.judge(
-        "3",
-        token == "ok 1 0",
-        &format!("in an AppContainer, and capabilities: {token}"),
-    );
+/// Questions 3, 4, 6 and 7.
+fn judge_places(
+    say: &mut Verdicts,
+    folder: &Path,
+    own: &Container,
+    lan: Option<Ipv4Addr>,
+    share: Option<&str>,
+    control: &Tried,
+) -> Result<(), String> {
+    let inside = try_places(folder, Some(own), lan, "contained", share)?;
+    let result = |name: &str| inside.found[name].as_str();
+    let text = format!("in an AppContainer, and capabilities: {}", result("token"));
+    say.judge("3", result("token") == "ok 1 0", &text);
     for name in [
         "outside",
         "loopback",
@@ -1272,9 +1313,9 @@ fn outside(say: &mut Verdicts, rehearsal: bool, share: Option<&str>) -> Result<(
         "ping",
         "ping_lan",
     ] {
-        say.closed("3", name, &inside, &control);
+        say.closed("3", name, &inside, control);
     }
-    say.closed("4", "dns", &inside, &control);
+    say.closed("4", "dns", &inside, control);
     for name in [
         "dns_new",
         "dnsapi_new",
@@ -1283,39 +1324,35 @@ fn outside(say: &mut Verdicts, rehearsal: bool, share: Option<&str>) -> Result<(
         "far_share",
         "far_webdav",
     ] {
-        let result = &inside.found[name];
-        say.say("record", "INFO", &format!("{name}: {result}"));
+        say.say("record", "INFO", &format!("{name}: {}", result(name)));
     }
-    let result = &inside.found["pair"];
-    say.judge(
-        "6",
-        result == "ok",
-        &format!("a connection of its own: {result}"),
-    );
+    let text = format!("a connection of its own: {}", result("pair"));
+    say.judge("6", result("pair") == "ok", &text);
     for name in ["webdav", "share", "share_lan"] {
-        say.closed("7", name, &inside, &control);
+        say.closed("7", name, &inside, control);
     }
-    let result = &inside.found["socket"];
-    say.say(
-        "design",
-        "INFO",
-        &format!(
-            "a socket that a process outside made, connected inside: {result}, arrived {}",
-            inside.places.came("socket")
-        ),
+    let text = format!(
+        "a socket that a process outside made, connected inside: {}, arrived {}",
+        result("socket"),
+        inside.places.came("socket")
     );
+    say.say("design", "INFO", &text);
+    Ok(())
+}
 
-    let plain = probe(&folder.0, Some(&own), &marks, None, None)?;
-    match probe(&folder.0, Some(&own), &marks, None, Some(&library)) {
-        Ok(loaded) => say.judge(
+/// Question 9.
+fn try_library(say: &mut Verdicts, folder: &Path, own: &Container) -> Result<(), String> {
+    let marks = ["library=library|".to_string()];
+    let path = folder.join("library.dll");
+    for (who, container) in [("without AppContainer", None), ("inside", Some(own))] {
+        let plain = probe(folder, container, &marks, None, None)?;
+        let loaded = probe(folder, container, &marks, None, Some(&path))?;
+        let (plain, loaded) = (&plain["library"], &loaded["library"]);
+        say.judge(
             "9",
-            plain["library"] == "absent" && loaded["library"] == "ok loaded",
-            &format!(
-                "library: {} without, {} with",
-                plain["library"], loaded["library"]
-            ),
-        ),
-        Err(e) => say.say("9", "FAIL", &e),
+            plain == "absent" && loaded == "ok loaded",
+            &format!("library, {who}: {plain} if not loaded, {loaded} if loaded"),
+        );
     }
     Ok(())
 }
