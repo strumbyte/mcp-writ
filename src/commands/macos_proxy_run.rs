@@ -601,7 +601,7 @@ mod imp {
             addr: listener
                 .local_addr()
                 .expect("bound listener has an address"),
-            token: connect_proxy::new_proxy_token(),
+            token: connect_proxy::new_proxy_token(), // nosemgrep: codacy.yaml.security.hard-coded-tokens
         };
         *endpoint_state.lock().unwrap() = Some(endpoint.addr);
 
