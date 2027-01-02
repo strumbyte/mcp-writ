@@ -482,7 +482,7 @@ server "files" {
 | ツールの `allow`・`deny` の `argument="source"` | その引数だけに効く規則。自分の `allow` を持つ引数には、名前のない `allow` を使わない |
 | ツールの `allow` の `argument=#false` | プロセスには必要だが、引数では指定させない |
 | ツールの `network { inbound allow=#true }`、`process { allow }` | 接続の待ち受けと子プロセスの起動。書かなければ禁止 |
-| ツールか `runtime` の `network { system-certificate-check allow=#true }` | macOS で、宛先を限っていても、証明書の検証を OS に任せられるようにする。Go のプログラムと `pip` に必要。宛先の制限を通らない経路が1つ開く（後述）。ほかの OS では証明書の検証は変わらないが、書いたツールと書いていないツールが別のワーカーになるのは同じ |
+| ツールか `runtime` の `network { system-certificate-check allow=#true }` | macOS で、宛先を限っていても、証明書の検証を OS に任せられるようにする。Go のプログラムと `pip` に必要。宛先の制限を通らない経路が1つ開く（後述）。ほかの OS では証明書の検証は変わらないが、書いたツールと書いていないツールが別のワーカーになることがあるのは同じ |
 
 子プロセスは、`runtime` か、同じワーカーのツールに `process { allow }` がなければ、サーバーは起動できません。スレッドは使えます。許可した場合の子プロセスには、サーバーと同じ制限がかかります。次の点に注意してください。
 
