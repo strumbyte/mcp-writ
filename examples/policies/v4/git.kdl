@@ -39,6 +39,10 @@ runtime {
 defaults {
     syscalls {
         // git sets the mode of the objects that it writes.
+        // Linux does not hold these to the paths allowed above, so every
+        // process of the server, also one that only reads, can change the mode
+        // of any file that its user owns. If you allow no tool to write, add
+        // `syscalls { deny "chmod" "fchmod" "fchmodat" }` to your `defaults`.
         allow "chmod" "fchmod" "fchmodat"
     }
 }
