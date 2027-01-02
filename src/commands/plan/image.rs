@@ -1096,8 +1096,10 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                 ) && k.status == PlanCheckStatus::Fail
             }),
             "launch.runner" => report.checks.iter().any(|k| {
-                matches!(k.id, "image.inspect" | "runner.entrypoint" | "runner.host")
-                    && k.status == PlanCheckStatus::Fail
+                matches!(
+                    k.id,
+                    "image.inspect" | "runner.entrypoint" | "runner.host" | "runner.workers"
+                ) && k.status == PlanCheckStatus::Fail
             }),
             "launch.policy" => policy.is_none(),
             _ => false,
