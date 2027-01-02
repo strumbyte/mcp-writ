@@ -627,7 +627,7 @@ defaults {
     syscalls {
         allow "read" "write" "openat" "close" "fstat" "newfstatat"
         allow "mmap" "munmap" "mprotect" "brk" "pread64" "lseek"
-        allow "rt_sigaction" "rt_sigprocmask" "rt_sigreturn" "futex"
+        allow "rt_sigaction" "rt_sigprocmask" "rt_sigreturn" "futex" "restart_syscall"
         allow "set_tid_address" "set_robust_list" "rseq" "arch_prctl"
         allow "getrandom" "prlimit64" "execve" "exit" "exit_group"
     }

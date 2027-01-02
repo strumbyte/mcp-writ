@@ -2063,6 +2063,9 @@ fn version_4_example_policies_match_the_older_ones_and_work_as_shown() {
     for name in ["runtime/node.kdl", "runtime/python.kdl"] {
         let (old, new) = (load(&old.join(name)), load(&new.join(name)));
         assert_eq!(old.syscalls.allowed, new.syscalls.allowed, "{name}");
+        // Without it a timed wait that a signal interrupts ends the server.
+        let resumes = |name: &String| name == "restart_syscall";
+        assert!(new.syscalls.allowed.iter().any(resumes), "{name}");
     }
     let names = |dir: &Path| {
         let mut names: Vec<String> = std::fs::read_dir(dir)
