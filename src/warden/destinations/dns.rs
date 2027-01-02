@@ -2,7 +2,7 @@
 //! port 53 comes here instead, so that an allowed name opens the addresses it
 //! has, for this process only.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,43 +10,61 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::dnsgate::server::{QueryCore, read_frame, write_frame};
+use crate::policy::EgressProto;
 
 /// The port that is redirected.
 pub(super) const PORT: u16 = 53;
+
+/// How many name servers one UDP socket can ask and tell apart.
+pub(super) const SERVERS: usize = 3;
 
 const MAX_CONNECTIONS: usize = 32;
 const IDLE: Duration = Duration::from_secs(30);
 
 /// The name servers of all supervised processes here. A process may use its
 /// own only, and only by asking for port 53.
-static IN_USE: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+static IN_USE: Mutex<Vec<(EgressProto, SocketAddr)>> = Mutex::new(Vec::new());
 
 pub(super) struct NameServer {
-    pub(super) udp: SocketAddr,
+    /// All answer alike.
+    pub(super) udp: [SocketAddr; SERVERS],
     pub(super) tcp: SocketAddr,
-    tasks: [AbortHandle; 2],
+    tasks: Vec<AbortHandle>,
 }
 
 impl NameServer {
     /// Needs a Tokio runtime.
     pub(super) fn start(core: QueryCore) -> std::io::Result<Self> {
-        let local = (Ipv4Addr::LOCALHOST, 0);
-        let udp = std::net::UdpSocket::bind(local)?;
-        udp.set_nonblocking(true)?;
-        let tcp = std::net::TcpListener::bind(local)?;
-        tcp.set_nonblocking(true)?;
-        let (udp, tcp) = (UdpSocket::from_std(udp)?, TcpListener::from_std(tcp)?);
-        let addresses = (udp.local_addr()?, tcp.local_addr()?);
-        in_use().extend([addresses.0.port(), addresses.1.port()]);
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let listener = std::net::TcpListener::bind(local)?;
+        listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(listener)?;
+        let (mut sockets, mut udp) = (Vec::new(), [local; SERVERS]);
+        for at in &mut udp {
+            let socket = std::net::UdpSocket::bind(local)?;
+            socket.set_nonblocking(true)?;
+            *at = socket.local_addr()?;
+            sockets.push(UdpSocket::from_std(socket)?);
+        }
+        let mut own = Self {
+            udp,
+            tcp: listener.local_addr()?,
+            tasks: Vec::new(),
+        };
+        in_use().extend(own.addresses());
         let core = Arc::new(core);
-        Ok(Self {
-            udp: addresses.0,
-            tcp: addresses.1,
-            tasks: [
-                tokio::spawn(datagrams(udp, core.clone())).abort_handle(),
-                tokio::spawn(connections(tcp, core)).abort_handle(),
-            ],
-        })
+        for socket in sockets {
+            let task = tokio::spawn(datagrams(socket, core.clone()));
+            own.tasks.push(task.abort_handle());
+        }
+        let task = tokio::spawn(connections(listener, core));
+        own.tasks.push(task.abort_handle());
+        Ok(own)
+    }
+
+    fn addresses(&self) -> Vec<(EgressProto, SocketAddr)> {
+        let udp = self.udp.map(|at| (EgressProto::Udp, at));
+        [&udp[..], &[(EgressProto::Tcp, self.tcp)]].concat()
     }
 }
 
@@ -55,24 +73,18 @@ impl Drop for NameServer {
         for task in &self.tasks {
             task.abort();
         }
-        let own = [self.udp.port(), self.tcp.port()];
-        for port in own {
-            let mut all = in_use();
-            if let Some(at) = all.iter().position(|p| *p == port) {
-                all.swap_remove(at);
-            }
-        }
+        let own = self.addresses();
+        in_use().retain(|at| !own.contains(at));
     }
 }
 
-fn in_use() -> std::sync::MutexGuard<'static, Vec<u16>> {
+fn in_use() -> std::sync::MutexGuard<'static, Vec<(EgressProto, SocketAddr)>> {
     IN_USE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether a name server of a supervised process listens on this port of the
-/// machine.
-pub(super) fn is_name_server(port: u16) -> bool {
-    in_use().contains(&port)
+/// Whether a name server of a supervised process listens there.
+pub(super) fn is_name_server(proto: EgressProto, ip: IpAddr, port: u16) -> bool {
+    in_use().contains(&(proto, SocketAddr::new(ip, port)))
 }
 
 async fn datagrams(socket: UdpSocket, core: Arc<QueryCore>) {
@@ -116,7 +128,9 @@ async fn connection(mut stream: TcpStream, from: SocketAddr, core: Arc<QueryCore
         let Some(answer) = core.answer(&query, from, true).await else {
             return;
         };
-        if write_frame(&mut stream, &answer).await.is_err() {
+        // Nor may a process that does not read keep its place for ever.
+        let written = tokio::time::timeout(IDLE, write_frame(&mut stream, &answer)).await;
+        if !matches!(written, Ok(Ok(()))) {
             return;
         }
     }

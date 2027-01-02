@@ -924,7 +924,8 @@ impl Warden {
         }
         #[cfg(target_os = "linux")]
         if self.destinations.is_some() && sandbox_skip.is_none() {
-            let mut plan = plan::build_plan_supervised(&self.policy, opts, dry_run);
+            let mut plan =
+                plan::build_plan_supervised(&self.policy, opts, dry_run, self.guest_entrypoint);
             plan.mechanism = self.mechanism_record();
             return plan;
         }

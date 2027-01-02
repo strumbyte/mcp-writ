@@ -1730,6 +1730,16 @@ fn abi_v1_to_v3_drops_tcp_under_degraded() {
     }
 }
 
+/// A supervisor has them then.
+#[test]
+fn abi_v1_to_v3_drops_no_tcp_rules_that_landlock_does_not_have() {
+    let mut p = bare_port_policy();
+    p.sandbox.allow_degraded = true;
+    assert!(abi_violations(&p, 1, false).is_empty());
+    p.sandbox.allow_degraded = false;
+    assert_eq!(abi_violations(&p, 1, false).len(), 1);
+}
+
 #[test]
 fn abi_v1_to_v3_keeps_fs_under_degraded() {
     // fs rights exist since ABI v1 — a declared fs grant alone is

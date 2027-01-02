@@ -5,11 +5,13 @@
 //! itself, on the socket of the process and with the address it judged.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 use crate::dnsgate::DynamicAllowList;
 use crate::execution::DestinationStats;
@@ -20,7 +22,7 @@ use crate::warden::unotify::notif::{
     notif_resp_continue, notif_resp_error, notif_resp_result, notify_id_valid, notify_send,
 };
 
-use super::dns::{self, NameServer};
+use super::dns::{self, NameServer, SERVERS};
 use super::pool::Pool;
 use super::remote::{self, Control, Header, MMSGHDR, Parts};
 use super::socket::{Kind, Named, Place, RawAddr, Socket, parse};
@@ -38,18 +40,26 @@ const REPEATED: Duration = Duration::from_secs(60);
 /// Refused datagrams recorded in one second.
 const DENIALS_PER_SECOND: u32 = 32;
 
+/// How long the record of a refused call may hold up the end.
+const LAST_RECORD: Duration = Duration::from_secs(1);
+
+/// The name servers a socket asked. Each has its own place, so that an answer
+/// shows which of them was asked.
+type Asked = [Option<Place>; SERVERS];
+
 /// What all threads of one supervisor share.
 pub(super) struct Supervisor {
     pub(super) listener: OwnedFd,
     /// An `eventfd` that becomes readable, and stays so, when it is over.
     pub(super) over: OwnedFd,
-    pub(super) stopped: AtomicBool,
+    /// Whether it is over, for what waits for the audit log.
+    pub(super) stopped: watch::Sender<bool>,
     pub(super) runtime: tokio::runtime::Handle,
     pub(super) gate: FlowGate,
     pub(super) grants: Arc<DynamicAllowList>,
     pub(super) names: Option<NameServer>,
     pub(super) pool: Arc<Pool>,
-    pub(super) redirected: Mutex<Recent<u64, Place>>,
+    pub(super) redirected: Mutex<Recent<u64, Asked>>,
     pub(super) flows: Mutex<Flows>,
     pub(super) stats: Counters,
 }
@@ -166,7 +176,40 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Supervisor {
     fn is_over(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        *self.stopped.borrow()
+    }
+
+    /// Waits for the audit log, but not for longer than `grace` once it is
+    /// over: a log that takes nothing more must not keep a process alive.
+    fn recorded<T>(&self, record: impl Future<Output = T>, grace: Duration) -> Option<T> {
+        let mut stopped = self.stopped.subscribe();
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                done = record => Some(done),
+                () = async {
+                    let _ = stopped.wait_for(|stopped| *stopped).await;
+                    tokio::time::sleep(grace).await;
+                } => None,
+            }
+        })
+    }
+
+    /// Where the question of a socket to the server `to` goes.
+    fn redirect(&self, names: &NameServer, socket: &Socket, to: &Place) -> SocketAddr {
+        let mut redirected = lock(&self.redirected);
+        let mut asked = redirected
+            .map
+            .get(&socket.cookie)
+            .copied()
+            .unwrap_or_default();
+        let known = asked.iter().position(|server| *server == Some(*to));
+        let free = || asked.iter().position(Option::is_none);
+        // C libraries use up to three.
+        let at = known.or_else(free).unwrap_or(SERVERS - 1);
+        asked[at] = Some(*to);
+        redirected.insert(socket.cookie, asked);
+        names.udp[at]
     }
 
     /// Whether the process may use this destination. Records the decision.
@@ -176,7 +219,7 @@ impl Supervisor {
             Kind::Udp => EgressProto::Udp,
             Kind::Local | Kind::Other => return Err(libc::EACCES),
         };
-        let verdict = if to.ip.is_loopback() && dns::is_name_server(to.port) {
+        let verdict = if dns::is_name_server(proto, to.ip, to.port) {
             IpVerdict::Deny {
                 decision: "name-server-of-another-process",
                 rule: None,
@@ -196,7 +239,8 @@ impl Supervisor {
                 let authorized = self
                     .gate
                     .authorize(proto, to.ip, to.port, basis, rule.as_deref());
-                if self.runtime.block_on(authorized).is_err() {
+                let recorded = self.recorded(authorized, Duration::ZERO);
+                if !matches!(recorded, Some(Ok(()))) {
                     // The next datagram needs the record too.
                     lock(&self.flows).forget(socket.cookie, to);
                     return Err(libc::EACCES);
@@ -231,7 +275,7 @@ impl Supervisor {
                     let denied = self
                         .gate
                         .denied(proto, to.ip, to.port, decision, rule.as_deref());
-                    self.runtime.block_on(denied);
+                    self.recorded(denied, LAST_RECORD);
                 }
                 Err(libc::EACCES)
             }
@@ -248,10 +292,7 @@ impl Supervisor {
                 count(&self.stats.name_server_calls);
                 match socket.kind {
                     Kind::Tcp => Place::from(names.tcp),
-                    Kind::Udp => {
-                        lock(&self.redirected).insert(socket.cookie, *to);
-                        Place::from(names.udp)
-                    }
+                    Kind::Udp => Place::from(self.redirect(names, socket, to)),
                     Kind::Local | Kind::Other => return Err(libc::EACCES),
                 }
             }
@@ -260,6 +301,10 @@ impl Supervisor {
                 *to
             }
         };
+        // It may have ended while the record was written.
+        if self.is_over() {
+            return Err(libc::EACCES);
+        }
         Ok(to.raw(socket.v6))
     }
 }
@@ -567,17 +612,27 @@ impl Call {
                 remote::write(call.pid, slot + remote::MSGHDR as u64, &len.to_ne_bytes())?;
                 Ok(at + 1)
             };
-            let result = match sent {
-                Ok(mut transfer) => match transfer.step(&self) {
-                    Some(result) => report(&self, result),
-                    // The process may be told that not all of it was sent.
-                    None if at == 0 => return self.carry(transfer, report),
-                    None => Err(libc::EAGAIN),
-                },
-                Err(errno) => Err(errno),
+            // An error counts only if it is about the first.
+            let or_before = move |result: Result<usize, i32>| match result {
+                Err(_) if at > 0 => Ok(at),
+                result => result,
             };
-            if let Err(errno) = result {
-                return self.answer(if at == 0 { Err(errno) } else { Ok(at) });
+            let mut transfer = match sent {
+                Ok(transfer) => transfer,
+                Err(errno) => return self.answer(or_before(Err(errno))),
+            };
+            // A part of it may be on its way already, so it is brought to its
+            // end. The process may be told that not all messages were sent.
+            let Some(result) = transfer.step(&self) else {
+                return self.carry(transfer, move |call, result| {
+                    or_before(report(call, result))
+                });
+            };
+            let whole = result == Ok(transfer.len());
+            let result = report(&self, result);
+            // What follows a part would not fit to it.
+            if !whole || result.is_err() {
+                return self.answer(or_before(result));
             }
         }
         self.answer(Ok(messages));
@@ -627,7 +682,7 @@ impl Call {
         });
     }
 
-    fn incoming(&self, socket: Socket, asked: Place, flags: i32) -> Result<Incoming, i32> {
+    fn incoming(&self, socket: Socket, asked: Asked, flags: i32) -> Result<Incoming, i32> {
         let slots = match self.nr {
             libc::SYS_recvfrom => {
                 let mut room = [0u8; 4];
@@ -710,6 +765,13 @@ enum Body {
 }
 
 impl Transfer {
+    fn len(&self) -> usize {
+        match &self.body {
+            Body::Whole(data) => data.len(),
+            Body::Stream { parts, .. } => parts.len(),
+        }
+    }
+
     /// `None` if the socket takes no more for now.
     fn step(&mut self, call: &Call) -> Option<Result<usize, i32>> {
         // What the kernel keeps to itself is not passed on.
@@ -770,8 +832,8 @@ struct Slot {
 
 struct Incoming {
     socket: Socket,
-    /// The server that the process believes it asked.
-    asked: Place,
+    /// The servers that the process believes it asked.
+    asked: Asked,
     flags: i32,
     many: bool,
     slots: Vec<Slot>,
@@ -799,12 +861,12 @@ impl Incoming {
         let got = self.socket.receive(slot.parts.len().min(65_535), flags)?;
         slot.parts.copy_out(call.pid, &got.data)?;
         let names = call.own.names.as_ref();
-        let redirected = names.is_some_and(|n| got.from == Place::from(n.udp).raw(self.socket.v6));
-        let from = if redirected {
-            self.asked.raw(self.socket.v6)
-        } else {
-            got.from
-        };
+        let v6 = self.socket.v6;
+        let server = names.and_then(|names| {
+            let mut all = names.udp.iter();
+            self.asked[all.position(|at| got.from == Place::from(*at).raw(v6))?]
+        });
+        let from = server.map_or(got.from, |server| server.raw(v6));
         let (pid, name) = (call.pid, from.bytes());
         if slot.name != 0 {
             let room = usize::try_from(slot.room).map_err(|_| libc::EINVAL)?;

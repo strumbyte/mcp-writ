@@ -365,9 +365,11 @@ pub const LINUX_DESTINATIONS: MechanismCapability = MechanismCapability {
             os: Some("name-server-per-process"),
             granularity: &["fqdn"],
             transports: &["dns"],
-            note: "what a process sends to port 53 (UDP and TCP) goes to a name server of its \
-                   own, which answers by its rules; an allowed name opens the addresses it has, \
-                   for this process only and as long as the answer is valid",
+            note: "where a rule names a host, or every destination is allowed, what a process \
+                   sends to port 53 (UDP and TCP) goes to a name server of its own, which \
+                   answers by its rules; an allowed name opens the addresses it has, for this \
+                   process only and as long as the answer is valid; otherwise port 53 is like \
+                   any other",
         },
         LayerCapability {
             layer: "ip",
@@ -383,7 +385,7 @@ pub const LINUX_DESTINATIONS: MechanismCapability = MechanismCapability {
     requires: &[
         Requirement {
             id: "seccomp-user-notif",
-            detail: "kernel >= 5.9, x86_64 or aarch64",
+            detail: "kernel >= 5.19, x86_64 or aarch64",
         },
         Requirement {
             id: "pidfd_getfd",
@@ -409,7 +411,8 @@ pub const LINUX_DESTINATIONS: MechanismCapability = MechanismCapability {
         "`pidfd_getfd`, `process_vm_readv` or seccomp notifications are not available — refused, \
          with how to start the container",
         "a rule names a Unix socket, or port 53 beside a rule with a name",
-        "a rule allows a name, and no name server of /etc/resolv.conf can be reached",
+        "a rule allows a name, or denies one while the process could ask a name server by \
+         itself, and no name server of /etc/resolv.conf can be reached",
         "the supervisor ends while the process runs — the process is stopped",
     ],
 };

@@ -283,6 +283,20 @@ fn net_handle_set(
     }
 }
 
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+fn resolv_conf_grant(state: ControlState, reason: String) -> ProcessGrant {
+    ProcessGrant {
+        subject: GrantSubject::Rule {
+            kind: "resolv-conf",
+            name: RESOLV_CONF.to_string(),
+        },
+        origin: GrantOrigin::Runtime,
+        state,
+        reason: Some(reason),
+    }
+}
+
 /// Lets the process read `/etc/resolv.conf`, and nothing beside it.
 fn add_resolv_conf(
     ruleset: RulesetCreated,
@@ -290,19 +304,8 @@ fn add_resolv_conf(
     grants: &mut Vec<ProcessGrant>,
     reason: &str,
 ) -> Result<RulesetCreated, WardenError> {
-    const PATH: &str = "/etc/resolv.conf";
-    let mut grant = |state, reason: String| {
-        grants.push(ProcessGrant {
-            subject: GrantSubject::Rule {
-                kind: "resolv-conf",
-                name: PATH.to_string(),
-            },
-            origin: GrantOrigin::Runtime,
-            state,
-            reason: Some(reason),
-        });
-    };
-    match PathFd::new(PATH) {
+    let mut grant = |state, reason| grants.push(resolv_conf_grant(state, reason));
+    match PathFd::new(RESOLV_CONF) {
         Ok(fd) => {
             let ruleset = ruleset
                 .add_rule(path_beneath(fd, read_access)?)
@@ -869,12 +872,23 @@ fn create_landlock_ruleset_inner(
                 });
             }
         }
-        ruleset = add_resolv_conf(
-            ruleset,
-            read_access,
-            &mut grants,
-            "names the server of a lookup, which is then answered by the rules of this process",
-        )?;
+        if super::destinations::uses_names(policy) {
+            if let Some(deny) = worker::denial_of(policy, std::path::Path::new(RESOLV_CONF))? {
+                // C libraries then ask this machine, and are answered too.
+                grants.push(resolv_conf_grant(
+                    ControlState::Skipped,
+                    format!("denied by '{deny}'"),
+                ));
+            } else {
+                ruleset = add_resolv_conf(
+                    ruleset,
+                    read_access,
+                    &mut grants,
+                    "names the server of a lookup, which is then answered by the rules of this \
+                     process",
+                )?;
+            }
+        }
         return Ok(LandlockBuild {
             ruleset,
             grants,

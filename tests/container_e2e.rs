@@ -2054,8 +2054,8 @@ async fn test_container_limits_destinations_of_separate_processes() {
     };
     let stream = to("dial", format!("{here}:{tcp}"));
     let datagram = to("datagram", format!("{here}:{udp}"));
-    let allowed = to("dial_plain", "example.com:443".to_string());
-    let other = to("dial_plain", "example.org:443".to_string());
+    let allowed = to("lookup", "example.com:443".to_string());
+    let other = to("lookup", "example.org:443".to_string());
     let bounding = to("bounding", "19".to_string());
     let calls = [
         ("a", &*stream),

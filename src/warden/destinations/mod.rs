@@ -21,10 +21,11 @@ use crate::dnsgate::DynamicAllowList;
 use crate::dnsgate::server::{DEFAULT_MAX_GRANTS, GateConfig, QueryCore};
 use crate::error::{SandboxStage, WardenError};
 use crate::execution::DestinationSession;
-use crate::policy::{EgressDest, Policy, host};
+use crate::policy::{EgressDest, EgressRule, OutboundPolicy, Policy, host};
 use crate::warden::EgressLaunchCtx;
 use crate::warden::flow_gate::FlowGate;
 use crate::warden::ip_eval::IpLayerEvaluator;
+use crate::warden::unotify::handoff::knows_killable_wait;
 use crate::warden::unotify::notif::{notify_recv, read_remote};
 
 mod calls;
@@ -64,11 +65,22 @@ fn is_name(dest: &EgressDest) -> bool {
     matches!(dest, EgressDest::Host(name) if name != "*" && !host::host_is_ip_literal(name))
 }
 
-/// Whether the process may look names up.
-fn uses_names(policy: &Policy) -> bool {
+/// Whether the process needs a name server of its own: to look names up, or
+/// because a name is denied beside something wider.
+pub(super) fn uses_names(policy: &Policy) -> bool {
     let outbound = &policy.network.outbound;
-    let named = |rule: &crate::policy::EgressRule| rule.allow && is_name(&rule.dest);
+    let named = |rule: &EgressRule| is_name(&rule.dest);
     !outbound.deny_all_others || outbound.egress_rules().iter().any(named)
+}
+
+/// Whether the process could ask a name server by itself.
+fn reaches_name_servers(outbound: &OutboundPolicy) -> bool {
+    let opens = |rule: &EgressRule| {
+        rule.allow
+            && !matches!(rule.dest, EgressDest::Unix(_))
+            && rule.port.is_none_or(|port| port == dns::PORT)
+    };
+    !outbound.deny_all_others || outbound.egress_rules().iter().any(opens)
 }
 
 /// Rules of `policy` that cannot be kept on `route`.
@@ -86,6 +98,13 @@ pub(crate) fn violations(policy: &Policy, route: &Route) -> Vec<String> {
             out.push(format!(
                 "egress rule '{text}' names a host, and no name server in /etc/resolv.conf can \
                  be reached"
+            ));
+        } else if is_name(&rule.dest) && route.upstream.is_none() && reaches_name_servers(outbound)
+        {
+            out.push(format!(
+                "egress rule '{text}' denies a host by its name, and no name server in \
+                 /etc/resolv.conf can be reached, while the other rules let the process ask one \
+                 by itself"
             ));
         } else if rule.port == Some(dns::PORT) && route.upstream.is_some() {
             out.push(format!(
@@ -124,6 +143,7 @@ pub(crate) fn unavailable() -> Option<String> {
         if rc != 0 {
             return Err(("seccomp notifications", io::Error::last_os_error()));
         }
+        knows_killable_wait().map_err(|e| ("seccomp notifications of Linux 5.19", e))?;
         let word = 7u32;
         read_remote(me, &raw const word as u64, &mut [0u8; 4])
             .map_err(|e| ("process_vm_readv", e))?;
@@ -135,7 +155,7 @@ pub(crate) fn unavailable() -> Option<String> {
     let (what, e) = probe().err()?;
     Some(format!(
         "limiting the destinations of a tool needs {what}, which is not available here ({e}); \
-         start the container with '--cap-add SYS_PTRACE', on Linux 5.9 or later"
+         start the container with '--cap-add SYS_PTRACE', on Linux 5.19 or later"
     ))
 }
 
@@ -155,10 +175,24 @@ pub(crate) struct DestinationsRuntime {
     lost: AtomicBool,
 }
 
-/// Starts to answer the calls of a process that was started with
-/// [`Route::filter`]. Needs a Tokio runtime, which has to outlive the process.
-pub(super) fn start(
+/// What starts to answer the calls of a process, once there is the listener
+/// of its [`Route::filter`]. Needs a Tokio runtime, which has to outlive the
+/// process.
+pub(super) fn starter(
     policy: &Policy,
+    route: &Route,
+    ctx: EgressLaunchCtx,
+) -> impl FnOnce(OwnedFd) -> io::Result<DestinationsRuntime> + Send + use<> {
+    let (outbound, route) = (policy.network.outbound.clone(), *route);
+    let runtime = tokio::runtime::Handle::current();
+    move |listener| {
+        let _runtime = runtime.enter();
+        start(outbound, &route, listener, ctx).map_err(io::Error::other)
+    }
+}
+
+fn start(
+    outbound: OutboundPolicy,
     route: &Route,
     listener: OwnedFd,
     ctx: EgressLaunchCtx,
@@ -166,9 +200,8 @@ pub(super) fn start(
     let failed = |what: &str, e: String| {
         WardenError::sandbox_setup(SandboxStage::Prepare, format!("destinations: {what}: {e}"))
     };
-    let outbound = &policy.network.outbound;
     let evaluator =
-        IpLayerEvaluator::new_namespaced(outbound).map_err(|e| failed("network rules", e))?;
+        IpLayerEvaluator::new_namespaced(&outbound).map_err(|e| failed("network rules", e))?;
     let grants = Arc::new(DynamicAllowList::new(DEFAULT_MAX_GRANTS));
     let names = route.upstream.map(|upstream| {
         let core = QueryCore::new(
@@ -176,7 +209,7 @@ pub(super) fn start(
                 upstream,
                 ..GateConfig::default()
             },
-            Arc::new(outbound.clone()),
+            Arc::new(outbound),
             evaluator.nat64_prefixes().to_vec(),
             grants.clone(),
             ctx.audit.clone(),
@@ -192,7 +225,7 @@ pub(super) fn start(
     let shared = Arc::new(Supervisor {
         listener,
         over,
-        stopped: AtomicBool::new(false),
+        stopped: watch::Sender::new(false),
         runtime: tokio::runtime::Handle::current(),
         gate: FlowGate::new(
             evaluator,
@@ -313,7 +346,7 @@ impl DestinationsRuntime {
     }
 
     fn end(&self) {
-        self.shared.stopped.store(true, Ordering::Release);
+        self.shared.stopped.send_replace(true);
         let one = 1u64;
         // Safety: writes eight live bytes.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage

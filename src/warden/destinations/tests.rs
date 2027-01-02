@@ -45,20 +45,39 @@ struct Outcome {
     session: DestinationSession,
 }
 
-/// Runs `scenario` with these rules, and with a name server that asks
-/// `upstream`. It has to end well.
-async fn run(
-    scenario: &str,
-    policy: &Policy,
-    upstream: Option<SocketAddr>,
-    ports: &[u16],
-) -> Outcome {
+/// A machine without what the supervisor needs, unless tests have to run.
+fn skipped() -> bool {
+    let why = unavailable();
+    if let Some(why) = &why {
+        crate::testutil::skip_unless_required(why);
+    }
+    why.is_some()
+}
+
+/// A scenario that runs. It ends with its owner.
+struct Started {
+    child: tokio::process::Child,
+    runtime: DestinationsRuntime,
+    audit: AuditLogger,
+    log: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+fn begin(scenario: &str, policy: &Policy, upstream: Option<SocketAddr>, ports: &[u16]) -> Started {
     let dir = crate::testutil::real_tempdir().unwrap();
     let log = dir.path().join("audit.jsonl");
     let audit = AuditLogger::to_file(&log).unwrap();
     let route = Route::new(policy, upstream);
     let mut bits = crate::warden::linux_spawn::prepare_linux_child_sandbox(policy).unwrap();
-    let pull = crate::warden::unotify::handoff::enable_pulled(&mut bits, route.filter()).unwrap();
+    let ctx = EgressLaunchCtx {
+        launch_id: uuid::Uuid::now_v7(),
+        upstream: None,
+        audit: audit.clone(),
+        policy_ctx: None,
+    };
+    let start = starter(policy, &route, ctx);
+    let pull = crate::warden::unotify::handoff::enable_pulled(&mut bits, route.filter(), start);
+    let pull = pull.unwrap();
     let filter = bits.unotify.take().unwrap();
     // nosemgrep: rust.lang.security.current-exe.current-exe
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -81,19 +100,35 @@ async fn run(
             filter.apply()
         });
     }
-    let child = command.spawn().unwrap();
+    let mut command = tokio::process::Command::from(command);
+    let child = command.kill_on_drop(true).spawn().unwrap();
     drop(command);
-    let listener = pull.finish().unwrap();
-    let ctx = EgressLaunchCtx {
-        launch_id: uuid::Uuid::now_v7(),
-        upstream: None,
-        audit: audit.clone(),
-        policy_ctx: None,
-    };
-    let mut runtime = start(policy, &route, listener, ctx).unwrap();
-    let output = tokio::task::spawn_blocking(move || child.wait_with_output());
-    let output = tokio::time::timeout(Duration::from_secs(60), output).await;
-    let output = output.expect("the process hangs").unwrap().unwrap();
+    Started {
+        child,
+        runtime: pull.finish().unwrap(),
+        audit,
+        log,
+        _dir: dir,
+    }
+}
+
+/// Runs `scenario` with these rules, and with a name server that asks
+/// `upstream`. It has to end well.
+async fn run(
+    scenario: &str,
+    policy: &Policy,
+    upstream: Option<SocketAddr>,
+    ports: &[u16],
+) -> Outcome {
+    let Started {
+        child,
+        mut runtime,
+        audit,
+        log,
+        _dir,
+    } = begin(scenario, policy, upstream, ports);
+    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await;
+    let output = output.expect("the process hangs").unwrap();
     let said = [&output.stdout[..], &output.stderr[..]].concat();
     let said = String::from_utf8_lossy(&said).into_owned();
     assert!(
@@ -131,6 +166,9 @@ fn scenario() {
         "names" => names(&ports),
         "threads" => threads(&ports),
         "pairs" => pairs(),
+        "streams" => streams(&ports),
+        "denied name" => denied_name(&ports),
+        "held" => held(&ports),
         other => panic!("no scenario {other}"),
     }
 }
@@ -283,6 +321,74 @@ fn messages(ports: &[u16]) {
     assert_eq!(sent, -1);
     let e = io::Error::last_os_error();
     assert_eq!(e.raw_os_error(), Some(libc::EACCES));
+}
+
+/// Several messages at once on a connection. What the first call does not
+/// send is sent by a second one, as a program would do it.
+fn streams(ports: &[u16]) {
+    let stream = TcpStream::connect(at(ports[0])).unwrap();
+    let data: Vec<u8> = (0..3_000_000u32).map(|n| (n / 7) as u8).collect();
+    let mut back = stream.try_clone().unwrap();
+    let expected = data.clone();
+    let reader = std::thread::spawn(move || {
+        let mut all = vec![0u8; expected.len()];
+        back.read_exact(&mut all).unwrap();
+        assert!(all == expected, "the data arrived otherwise");
+    });
+    // The second is more than is moved at once.
+    let parts = [&data[..5], &data[5..2_000_000], &data[2_000_000..]];
+    let mut iov = parts.map(|part| libc::iovec {
+        iov_base: part.as_ptr().cast_mut().cast(),
+        iov_len: part.len(),
+    });
+    let [one, two, three] = &mut iov;
+    let mut all = [one, two, three].map(|iov| libc::mmsghdr {
+        msg_hdr: header(None, std::slice::from_mut(iov)),
+        msg_len: 0,
+    });
+    let mut sent = 0;
+    while sent < all.len() {
+        let rest = &mut all[sent..];
+        // Safety: everything the messages name is live for the call.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let n =
+            unsafe { libc::sendmmsg(stream.as_raw_fd(), rest.as_mut_ptr(), rest.len() as _, 0) };
+        assert!(n > 0, "{}", io::Error::last_os_error());
+        sent += n as usize;
+    }
+    let lengths = all.map(|message| message.msg_len as usize);
+    assert_eq!(lengths, parts.map(<[u8]>::len));
+    reader.join().unwrap();
+}
+
+/// Every name but one, and two servers that one socket asks.
+fn denied_name(_: &[u16]) {
+    let server = |last| SocketAddr::from(([192, 0, 2, last], dns::PORT));
+    assert_eq!(ask(server(53), "allowed.test"), [192, 0, 2, 7]);
+    assert!(ask(server(53), "denied.test").is_empty());
+    assert!(ask_tcp(server(53), "denied.test").is_empty());
+
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let servers = [server(53), server(54)];
+    for (id, server) in servers.iter().enumerate() {
+        let mut question = query("allowed.test");
+        question[1] = id as u8;
+        socket.send_to(&question, server).unwrap();
+    }
+    for _ in servers {
+        let mut answer = [0; 512];
+        let (_, from) = socket.recv_from(&mut answer).unwrap();
+        assert_eq!(from, servers[usize::from(answer[1])]);
+    }
+}
+
+/// The audit log takes nothing, and then it is over.
+fn held(ports: &[u16]) {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(errno(socket.send_to(b"one", at(ports[0]))), libc::EACCES);
 }
 
 /// The port is the one of a name server that the process may not use.
@@ -570,7 +676,101 @@ fn unused() -> u16 {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_sent_twice() {
+    if skipped() {
+        return;
+    }
+    let ports = [tcp_echo()];
+    let policy = policy(vec![local(ports[0], EgressProto::Tcp)]);
+    run("streams", &policy, None, &ports).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_denied_name_is_not_answered_beside_every_other() {
+    if skipped() {
+        return;
+    }
+    let host = |name: &str| EgressDest::Host(name.to_string());
+    let mut policy = policy(vec![
+        rule(true, host("*"), Some(443), EgressProto::Tcp),
+        rule(false, host("denied.test"), None, EgressProto::Any),
+    ]);
+    policy.network.outbound.denied_hosts = vec!["denied.test".to_string()];
+    let out = run("denied name", &policy, Some(upstream()), &[1]).await;
+    assert!(out.audit.contains("name=denied.test"), "{}", out.audit);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_that_takes_nothing_does_not_hold_up_the_end() {
+    if skipped() {
+        return;
+    }
+    let echo = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ports = [echo.local_addr().unwrap().port()];
+    let policy = policy(vec![local(ports[0], EgressProto::Udp)]);
+    let mut started = begin("held", &policy, None, &ports);
+    // The process needs longer than this to get to its call.
+    let hold = started.audit.hold();
+    let waits = async {
+        while started.runtime.session().stats.udp_flows == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let waits = tokio::time::timeout(Duration::from_secs(30), waits).await;
+    waits.expect("the process does not send");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let stopped = tokio::time::timeout(Duration::from_secs(10), started.runtime.stop()).await;
+    stopped.expect("it does not end");
+    drop(hold);
+    let output = tokio::time::timeout(Duration::from_secs(30), started.child.wait_with_output());
+    let output = output.await.expect("the process hangs").unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{said}");
+    echo.set_nonblocking(true).unwrap();
+    assert_eq!(errno(echo.recv_from(&mut [0; 8])), libc::EAGAIN);
+}
+
+/// The process would run without anybody to answer its calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_does_not_start_without_its_supervisor() {
+    if skipped() {
+        return;
+    }
+    let policy = policy(Vec::new());
+    let mut bits = crate::warden::linux_spawn::prepare_linux_child_sandbox(&policy).unwrap();
+    let program = filter::program(false);
+    let pull = crate::warden::unotify::handoff::enable_pulled(&mut bits, program, |_| {
+        Err::<(), _>(io::Error::other("expected in this test"))
+    });
+    let pull = pull.unwrap();
+    let apply = bits.unotify.take().unwrap();
+    let dir = crate::testutil::real_tempdir().unwrap();
+    let mark = dir.path().join("ran");
+    let mut command = Command::new("touch");
+    command.arg(&mark);
+    // Safety: system calls only.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            apply.apply()
+        });
+    }
+    assert!(command.spawn().is_err());
+    assert_eq!(
+        pull.finish().unwrap_err().to_string(),
+        "expected in this test"
+    );
+    assert!(!mark.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tcp_goes_only_where_it_may() {
+    if skipped() {
+        return;
+    }
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let ports = [
         tcp_echo(),
@@ -596,6 +796,9 @@ async fn tcp_goes_only_where_it_may() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_datagram_is_judged() {
+    if skipped() {
+        return;
+    }
     let ports = [udp_echo(), udp_echo()];
     let policy = policy(vec![local(ports[0], EgressProto::Udp)]);
     let (one, other) = tokio::join!(
@@ -614,6 +817,9 @@ async fn every_datagram_is_judged() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_name_opens_its_address_for_this_process_only() {
+    if skipped() {
+        return;
+    }
     let name = EgressDest::Host("allowed.test".to_string());
     let here = EgressDest::Cidr("127.0.0.0/8".to_string());
     let rules = vec![
@@ -650,6 +856,9 @@ fn another_name_server(policy: &Policy) -> dns::NameServer {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn calls_do_not_hold_up_each_other() {
+    if skipped() {
+        return;
+    }
     let ports = [tcp_echo()];
     let policy = policy(vec![local(ports[0], EgressProto::Tcp)]);
     let (many, pair) = tokio::join!(
@@ -683,6 +892,15 @@ fn what_cannot_be_kept_is_refused() {
     let port = || local(53, EgressProto::Udp);
     assert!(said(vec![port()], upstream).is_empty());
     assert!(said(vec![port(), name()], upstream)[0].contains("port 53"));
+    // A denied name needs one only if the process could ask for it.
+    let any = |port| rule(true, EgressDest::Host("*".into()), port, EgressProto::Any);
+    let denied = || EgressRule {
+        allow: false,
+        ..name()
+    };
+    assert!(said(vec![any(None), denied()], upstream).is_empty());
+    assert!(said(vec![any(None), denied()], None)[0].contains("name server"));
+    assert!(said(vec![any(Some(443)), denied()], None).is_empty());
 
     let mut ring = policy(vec![name()]);
     ring.syscalls.allowed.push("io_uring_enter".to_string());

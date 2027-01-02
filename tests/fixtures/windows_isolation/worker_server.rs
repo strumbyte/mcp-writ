@@ -128,6 +128,8 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
         "datagram" => datagram(value),
         #[cfg(target_os = "linux")]
         "datagram" => said(datagram(value)),
+        #[cfg(target_os = "linux")]
+        "lookup" => said(std::net::ToSocketAddrs::to_socket_addrs(value)),
         "pid" => std::process::id().to_string(),
         "exit" => std::process::exit(3),
         _ => "ok".into(),

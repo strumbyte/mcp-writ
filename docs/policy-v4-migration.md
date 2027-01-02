@@ -8,7 +8,7 @@ Versions 1 to 3 keep working as they are. Nothing has to be moved at once.
 
 ## When to move
 
-Version 4 is worth the work when the tools of a server need different things: one only reads and another writes, or only one needs the network. This also works in a container, except that a tool in a Windows container cannot be allowed to use the network. Stay with the older version for now if one needs that.
+Version 4 is worth the work when the tools of a server need different things: one only reads and another writes, or only one needs the network. This also works in a container, with two exceptions: in a Windows container, a tool cannot be allowed to use the network, and in no container can a tool be allowed to accept connections (`inbound allow=#true`). Stay with the older version for now if one needs that.
 
 ## The same policy before and after
 

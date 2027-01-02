@@ -1310,8 +1310,9 @@ impl Warden {
             let mut supervised = None;
             let armed = match (&self.destinations, ns_ctx, unotify_nrs) {
                 (Some(route), Some(ctx), None) => {
-                    unotify::handoff::enable_pulled(&mut sandbox_bits, route.filter())
-                        .map(|pull| supervised = Some((route, ctx, pull)))
+                    let start = destinations::starter(&self.policy, route, ctx);
+                    unotify::handoff::enable_pulled(&mut sandbox_bits, route.filter(), start)
+                        .map(|pull| supervised = Some(pull))
                         .map_err(WardenError::ProcessSpawn)
                 }
                 (Some(_), _, _) => Err(WardenError::sandbox_setup(
@@ -1442,6 +1443,14 @@ impl Warden {
             } else {
                 child::spawn_and_register(|| cmd.spawn(), |c| c.id().unwrap_or(0), launch_tag)
             };
+            // A supervisor that could not start has stopped the child before
+            // its program ran, and knows better than the child why.
+            let (spawned, supervisor) = match (spawned, supervised.map(|pull| pull.finish())) {
+                (Err(_), Some(Err(e))) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+                    (Err(e), None)
+                }
+                both => both,
+            };
             // The pre-exec child's own apply record — readable now that
             // spawn returned, unforgeable by the exec'd workload.
             let apply_snapshot = apply_record.as_ref().map(|r| r.snapshot());
@@ -1494,18 +1503,14 @@ impl Warden {
                             // child's pre_exec handed over. A spawn
                             // that armed the stage but cannot receive
                             // the fd is failed, not left supervised-None.
-                            let received = match (unotify_parent, supervised) {
+                            let received = match (unotify_parent, supervisor) {
                                 (Some(parent), _) => parent
                                     .recv_listener()
                                     .map(|listener| (Some(listener), None))
                                     .map_err(WardenError::ProcessSpawn),
-                                (None, Some((route, ctx, pull))) => pull
-                                    .finish()
-                                    .map_err(WardenError::ProcessSpawn)
-                                    .and_then(|listener| {
-                                        destinations::start(&self.policy, route, listener, ctx)
-                                    })
-                                    .map(|runtime| (None, Some(runtime))),
+                                (None, Some(started)) => started
+                                    .map(|runtime| (None, Some(runtime)))
+                                    .map_err(WardenError::ProcessSpawn),
                                 (None, None) => Ok((None, None)),
                             };
                             let (unotify_listener, destinations) = match received {

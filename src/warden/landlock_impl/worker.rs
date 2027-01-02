@@ -48,6 +48,18 @@ pub(super) fn add_file_rules(
     add_prepared(ruleset, policy, &files, grants)
 }
 
+/// The deny of `policy` that covers `path`, as it is written.
+pub(super) fn denial_of(
+    policy: &Policy,
+    path: &std::path::Path,
+) -> Result<Option<String>, WardenError> {
+    let denies = worker_files::denies(policy)
+        .map_err(|e| WardenError::sandbox_setup(SandboxStage::Policy, e))?;
+    let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let covering = denies.into_iter().find(|deny| deny.covers_path(&real));
+    Ok(covering.map(|deny| deny.spelling))
+}
+
 /// Whether [`add_file_rules`] could add its rules, without the cost of
 /// adding them: of a folder granted entry by entry, only one entry on each
 /// filesystem is tried. The launch itself tries them all.

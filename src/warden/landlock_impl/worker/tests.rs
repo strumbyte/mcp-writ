@@ -3,6 +3,7 @@ use landlock::Ruleset;
 use super::*;
 use crate::fspriv::ScratchDir;
 use crate::policy::FsPolicy;
+use crate::warden::landlock_impl::GrantSubject;
 
 fn worker(read: &[String], denied: &[String]) -> Policy {
     Policy {
@@ -111,4 +112,33 @@ fn a_check_refuses_what_the_launch_would() {
     std::fs::hard_link(path.join(".env"), path.join("pub/alias")).unwrap();
     let error = check_file_rules(&policy).unwrap_err().to_string();
     assert!(error.contains("hard link"), "{error}");
+}
+
+#[test]
+fn the_list_of_name_servers_opens_only_for_names_and_without_a_deny() {
+    use crate::policy::{EgressDest, EgressProto, EgressRule};
+    let granted = |host: &str, denied: &[&str]| {
+        let denied: Vec<String> = denied.iter().map(|d| d.to_string()).collect();
+        let mut policy = worker(&[], &denied);
+        policy.network.outbound.deny_all_others = true;
+        policy.network.outbound.egress_rules = vec![EgressRule {
+            allow: true,
+            dest: EgressDest::Host(host.to_string()),
+            port: Some(443),
+            proto: EgressProto::Tcp,
+        }];
+        let built = super::super::create_landlock_ruleset_supervised(&policy, None).unwrap();
+        let grant = built.grants.iter().find(|grant| {
+            matches!(&grant.subject, GrantSubject::Rule { kind, .. } if *kind == "resolv-conf")
+        })?;
+        Some((grant.state, grant.reason.clone().unwrap_or_default()))
+    };
+    assert_eq!(granted("192.0.2.1", &[]), None);
+    let (_, reason) = granted("a.test", &[]).unwrap();
+    assert!(!reason.contains("denied"), "{reason}");
+    for deny in ["/etc/**", "/etc/resolv.conf"] {
+        let (state, reason) = granted("a.test", &[deny]).unwrap();
+        assert_eq!(state, ControlState::Skipped);
+        assert_eq!(reason, format!("denied by '{deny}'"));
+    }
 }

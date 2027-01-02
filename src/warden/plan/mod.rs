@@ -552,12 +552,16 @@ pub(super) fn build_plan_supervised(
     policy: &Policy,
     opts: &SpawnOptions,
     dry_run: bool,
+    guest_entrypoint: bool,
 ) -> EnforcementPlan {
     let mut controls = shared_controls(policy, opts, dry_run, false, false);
     let mut os = os_controls_supervised(policy);
     let discovery = opts.discovery_grants.as_ref();
     let grants = match super::linux_spawn::prepare_linux_child_sandbox_for_launch(
-        policy, false, discovery, true,
+        policy,
+        guest_entrypoint,
+        discovery,
+        true,
     ) {
         Ok(bits) => bits.grants,
         Err(e) => {

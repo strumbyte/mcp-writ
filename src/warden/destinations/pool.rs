@@ -6,7 +6,9 @@ use std::time::Duration;
 
 type Job = Box<dyn FnOnce() + Send>;
 
-const MAX_THREADS: usize = 64;
+/// A process that has more calls waiting at once holds up its own further
+/// ones. A waiting thread costs a few pages.
+const MAX_THREADS: usize = 1024;
 /// How long a thread without work stays.
 const IDLE: Duration = Duration::from_secs(10);
 
@@ -134,6 +136,26 @@ mod tests {
         assert_eq!(heard.recv_timeout(SOON), Ok(2));
         drop(go);
         assert_eq!(heard.recv_timeout(SOON), Ok(1));
+        pool.close(SOON);
+        assert_eq!(pool.lock().threads, 0);
+    }
+
+    /// As with a server that sends to many slow clients.
+    #[test]
+    fn many_waiting_jobs_do_not_hold_up_others_either() {
+        let pool = Arc::new(Pool::default());
+        let (go, gone) = channel::<()>();
+        let gone = Arc::new(Mutex::new(gone));
+        for _ in 0..200 {
+            let gone = gone.clone();
+            pool.run(Box::new(move || {
+                let _ = gone.lock().unwrap().recv();
+            }));
+        }
+        let (said, heard) = channel();
+        pool.run(Box::new(move || said.send(()).unwrap()));
+        assert_eq!(heard.recv_timeout(SOON), Ok(()));
+        drop(go);
         pool.close(SOON);
         assert_eq!(pool.lock().threads, 0);
     }

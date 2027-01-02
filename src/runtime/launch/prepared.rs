@@ -503,7 +503,7 @@ impl<'a> PreparedLaunch<'a> {
                         select::dead_udp_allows_without_selection(policy)
                     },
                     select::dead_fs_grants_without_selection(policy),
-                    select::dropped_landlock_controls_without_selection(policy),
+                    select::dropped_landlock_controls_without_selection(policy, supervised),
                 ];
                 for reason in found.into_iter().flatten() {
                     // What the whole server may do is in each process.
