@@ -1533,7 +1533,7 @@ async fn generate_policy_version_rejects_other_values() {
         .expect("run generate-policy");
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("--policy-version must be 2 or 3"),
+        String::from_utf8_lossy(&out.stderr).contains("--policy-version must be 2, 3 or 4"),
         "stderr names the accepted values: {}",
         stderr_text(&out)
     );

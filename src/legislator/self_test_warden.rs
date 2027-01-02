@@ -76,6 +76,7 @@ pub(crate) async fn collect_warden_evidence(
     timeout: Duration,
 ) -> (WardenVerdict, String, SpawnStatus, String, String) {
     let _ = timeout;
+    let draft = &in_one_process(draft);
     #[cfg(not(target_os = "linux"))]
     return match spawn_short_lived(draft, command, tmpdir, Duration::from_millis(400)).await {
         Ok(spawn) => (
@@ -196,6 +197,24 @@ fn warden_probe_policy_notes() -> String {
      runtime syscalls added (including execve), extra Landlock directories. \
      Probe success does not prove the original draft can launch the server."
         .to_string()
+}
+
+/// `draft` for the one process that the self-test starts. Version 4 would run
+/// its tools in several, which the probe does not need: it replaces the grants
+/// of the draft with its own anyway.
+fn in_one_process(draft: &Policy) -> Policy {
+    let mut policy = draft.clone();
+    if policy.uses_isolation() {
+        policy.version = crate::policy::isolation::ISOLATION_VERSION - 1;
+        policy.isolation.clear();
+        policy.runtime_process = None;
+        // Up to version 3 reading a place includes running what is there.
+        let programs = std::mem::take(&mut policy.fs.executable);
+        for path in &programs {
+            push_unique(&mut policy.fs.read_only, path);
+        }
+    }
+    policy
 }
 
 /// The system trees the probe policy grants read-only wherever they

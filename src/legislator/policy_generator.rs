@@ -7,9 +7,10 @@ use crate::legislator::cross_validator::{
     CrossValidationResult, PermissionVerdict, VerdictCase, process_imports,
 };
 use crate::legislator::heuristics::{Permission, names_file_or_url};
-use crate::legislator::sample_args::schema_names_path;
+use crate::legislator::sample_args::{schema_names_path, top_level_path_arguments};
 use crate::legislator::source_bind::{InterpreterKind, UNBOUND_NAME, WorkloadHashes};
 use crate::linux_syscalls;
+use crate::policy::isolation::ISOLATION_VERSION;
 use crate::policy::opaque::OpaqueField;
 use crate::policy::review::MarkerKind;
 use crate::termutil::{escape_kdl_comment, escape_kdl_string};
@@ -43,10 +44,11 @@ const BASE_SYSCALLS: &[&str] = &[
 /// `server` block (`binary-hash` / `entrypoint-hash`, or the reason a target
 /// cannot be bound). Pass `&WorkloadHashes::default()` to emit none.
 ///
-/// `policy_version` is the version the draft declares, `2` or `3`; the CLI
-/// accepts nothing else. A draft that declares 3 follows the v3 grammar
+/// `policy_version` is the version the draft declares, `2` to `4`; the CLI
+/// accepts nothing else. A draft that declares 3 or 4 follows that grammar
 /// directly, so `check` reports `migration: null` instead of simulating a v2
-/// draft under v3 rules.
+/// draft under v3 rules. In version 4 the tools run in separate processes,
+/// each with the permissions of its own tools.
 pub fn generate_policy_with_version(
     result: &CrossValidationResult,
     capability: &CapabilityProfile,
@@ -56,8 +58,8 @@ pub fn generate_policy_with_version(
     policy_version: u32,
 ) -> String {
     debug_assert!(
-        matches!(policy_version, 2 | 3),
-        "generate_policy_with_version accepts only validated versions (2 or 3)"
+        matches!(policy_version, 2..=4),
+        "generate_policy_with_version accepts only validated versions (2 to 4)"
     );
     // Build the tools section first: when every emitted tool is denied
     // (F-10) the draft head must say so, or the operator reads an all-deny
@@ -126,11 +128,22 @@ pub fn generate_policy_with_version(
     out.push_str("//   server \"<name>\" { mcp { allow \"elicitation/create\" } }\n");
     out.push_str("// tools/list + tools/call stay protocol machinery.\n\n");
 
-    // defaults section
-    out.push_str("defaults {\n");
+    // What the server process needs to start, which version 4 keeps apart
+    // from the settings in `defaults`.
+    let isolated = policy_version >= ISOLATION_VERSION;
+    out.push_str(if isolated {
+        "runtime {\n"
+    } else {
+        "defaults {\n"
+    });
 
     // filesystem
-    build_fs_section(&mut out, result, capability, workload);
+    build_fs_section(&mut out, result, capability, workload, isolated);
+    if isolated {
+        build_runtime_process_section(&mut out, workload);
+        build_network_section(&mut out, result, capability, isolated);
+        out.push_str("}\n\ndefaults {\n");
+    }
 
     // syscalls
     let interpreter_baseline = workload.interpreter.and_then(interpreter_syscall_baseline);
@@ -140,7 +153,9 @@ pub fn generate_policy_with_version(
     }
 
     // network (advisory only — destinations are never inferred)
-    build_network_section(&mut out, result, capability);
+    if !isolated {
+        build_network_section(&mut out, result, capability, isolated);
+    }
 
     // environment (commented-out candidates only — restriction stays)
     build_environment_section(&mut out, workload);
@@ -399,9 +414,14 @@ fn takes_path(tools: &[ToolDefinition], tool_name: &str) -> Option<bool> {
 const PATHLESS_BLOCK: &str = " { filesystem { require-path #false } }";
 
 /// [`PATHLESS_BLOCK`] for a denied tool whose schema names no path, so that
-/// lifting `deny` is the only edit the tool needs.
-fn denied_tool_block(tools: &[ToolDefinition], tool_name: &str) -> &'static str {
-    if takes_path(tools, tool_name) == Some(false) {
+/// lifting `deny` is the only edit the tool needs. In version 4 a tool without
+/// paths accepts such a call anyway.
+fn denied_tool_block(
+    tools: &[ToolDefinition],
+    tool_name: &str,
+    policy_version: u32,
+) -> &'static str {
+    if policy_version < ISOLATION_VERSION && takes_path(tools, tool_name) == Some(false) {
         PATHLESS_BLOCK
     } else {
         ""
@@ -431,6 +451,112 @@ fn allowed_tool_paths(
          {{ filesystem {{ allow \"/data/**\" mode=\"{mode}\" }} }}"
     ));
     (format!("    {comment}\n"), "")
+}
+
+/// `(review_comments, block)` for an allowed tool in version 4, where the
+/// process of a tool has nothing that the tool does not declare. That it starts
+/// programs is known; which files and destinations it uses is not.
+fn isolated_tool_permissions(
+    result: &CrossValidationResult,
+    tools: &[ToolDefinition],
+    tool_name: &str,
+) -> (String, &'static str) {
+    let has = |permission: Permission| {
+        result
+            .allowed
+            .iter()
+            .any(|v| v.tool_name.as_deref() == Some(tool_name) && v.permission == permission)
+    };
+    let writes = has(Permission::FileWrite);
+    let uses_files = writes || has(Permission::FileRead);
+    let mode = if writes { "write" } else { "read" };
+    let mut comments = String::new();
+    let mut review = |kind: MarkerKind, text: &str| {
+        comments.push_str(&format!("    {}\n", kind.comment(text)));
+    };
+    if takes_path(tools, tool_name).unwrap_or(uses_files) {
+        let names: Vec<String> = tools
+            .iter()
+            .find(|t| t.name == tool_name)
+            .and_then(|t| t.input_schema.as_deref())
+            .map(top_level_path_arguments)
+            .unwrap_or_default()
+            .iter()
+            .map(|name| format!("argument=\"{}\"", escape_kdl_string(name)))
+            .collect();
+        let (scope, more) = match names.split_first() {
+            None => (String::new(), String::new()),
+            Some((name, [])) => (format!(" {name}"), String::new()),
+            Some((name, rest)) => (
+                format!(" {name}"),
+                format!(
+                    ", and a line each for {}; only what the tool changes needs mode=\"write\"",
+                    rest.join(", ")
+                ),
+            ),
+        };
+        review(
+            MarkerKind::ToolPaths,
+            &escape_kdl_comment(&format!(
+                "calls that name a path are denied until this tool has the paths it may use, \
+                 e.g. {{ filesystem {{ allow \"/data/**\" mode=\"{mode}\"{scope} }} }}{more}"
+            )),
+        );
+    } else if uses_files {
+        review(
+            MarkerKind::ToolPaths,
+            &format!(
+                "this tool uses files that its caller does not name, and its process reaches \
+                 none until they are allowed, e.g. {{ filesystem {{ allow \"/data/**\" \
+                 mode=\"{mode}\" argument=#false }} }}"
+            ),
+        );
+    }
+    if has(Permission::NetworkOutbound) || has(Permission::DatabaseAccess) {
+        review(
+            MarkerKind::NetworkOutbound,
+            "this tool reaches no destination until it has those it may use, e.g. \
+             { network { allow host=\"example.com\" port=443 } }",
+        );
+    }
+    let block = if has(Permission::ProcessExec) {
+        " { process { allow } }"
+    } else {
+        ""
+    };
+    (comments, block)
+}
+
+/// Version 4: a process for each set of permissions, and nothing for a tool
+/// but what its own block allows.
+fn emit_workers(out: &mut String) {
+    out.push_str(
+        "    // Tools with different permissions run in separate processes. Give tools that\n\
+         \u{20}   // share something in memory the same `worker=\"name\"`. If loading the policy\n\
+         \u{20}   // asks for `control`, write `workers \"split\" control=\"tool name\"`: the process\n\
+         \u{20}   // of that tool then answers everything but tool calls. Take the one with the\n\
+         \u{20}   // fewest permissions.\n\
+         \u{20}   workers \"split\"\n\
+         \u{20}   // `runtime` is for the server process, not for tool arguments. A tool has only\n\
+         \u{20}   // what its own `filesystem`, `network` and `process` allow.\n",
+    );
+}
+
+/// Version 4 refuses child processes unless they are allowed, and some
+/// programs start the server as one.
+fn build_runtime_process_section(out: &mut String, workload: &WorkloadHashes) {
+    let Some(reason) = &workload.starts_server_as_child else {
+        return;
+    };
+    out.push_str("    // === Child processes ===\n");
+    out.push_str(&format!(
+        "    {}\n",
+        MarkerKind::RuntimeSeed.comment(&escape_kdl_comment(&format!(
+            "{reason}; this lets every tool start programs — launch the server itself, as in \
+             `node server.js`, and remove it"
+        )))
+    ));
+    out.push_str("    process { allow }\n");
 }
 
 /// Close every tool's path allow-list. Without this a tool inherits the grants
@@ -610,7 +736,7 @@ fn build_tools_section(
                 MarkerKind::BlockedCapability
                     .comment(&escape_kdl_comment(&verdict.reason)),
                 escape_kdl_string(tool_name),
-                denied_tool_block(discovered, tool_name),
+                denied_tool_block(discovered, tool_name, policy_version),
             ));
         }
     }
@@ -631,12 +757,16 @@ fn build_tools_section(
                 tools.push(format!(
                     "{comments}{warnings}{schema_comment}    tool \"{}\" deny=#true{schema_prop}{}",
                     escape_kdl_string(tool_name),
-                    denied_tool_block(discovered, tool_name),
+                    denied_tool_block(discovered, tool_name, policy_version),
                 ));
                 continue;
             }
             let side_effect = determine_side_effect(result, tool_name);
-            let (path_comment, path_block) = allowed_tool_paths(result, discovered, tool_name);
+            let (path_comment, path_block) = if policy_version >= ISOLATION_VERSION {
+                isolated_tool_permissions(result, discovered, tool_name)
+            } else {
+                allowed_tool_paths(result, discovered, tool_name)
+            };
             tools.push(format!(
                 "{comments}{warnings}{schema_comment}{}{path_comment}    tool \"{}\" side_effect=\"{}\"{schema_prop}{path_block}{}",
                 grounding_comments(result, tool_name),
@@ -680,7 +810,7 @@ fn build_tools_section(
                 tools.push(format!(
                     "{comments}{warnings}{schema_comment}    tool \"{}\" deny=#true{schema_prop}{}",
                     escape_kdl_string(tool_name),
-                    denied_tool_block(discovered, tool_name),
+                    denied_tool_block(discovered, tool_name, policy_version),
                 ));
                 continue;
             }
@@ -689,7 +819,7 @@ fn build_tools_section(
                 "{comments}{warnings}{schema_comment}    {}\n    tool \"{}\" deny=#true{schema_prop}{}{}",
                 MarkerKind::UnboundTool.comment(&escape_kdl_comment(&verdict.reason)),
                 escape_kdl_string(tool_name),
-                denied_tool_block(discovered, tool_name),
+                denied_tool_block(discovered, tool_name, policy_version),
                 opaque_candidate_lines(discovered, tool_name),
             ));
         }
@@ -713,7 +843,7 @@ fn build_tools_section(
             tools.push(format!(
                 "{comments}{schema_comment}    tool \"{}\" deny=#true{schema_prop}{}",
                 escape_kdl_string(&live.name),
-                denied_tool_block(discovered, &live.name),
+                denied_tool_block(discovered, &live.name, policy_version),
             ));
         } else {
             // Findings without a capability verdict — unproven, not
@@ -724,7 +854,7 @@ fn build_tools_section(
                 "{comments}{schema_comment}    {}\n    tool \"{}\" deny=#true{schema_prop}{}{}",
                 MarkerKind::UnboundTool.comment("manifest findings without a capability verdict"),
                 escape_kdl_string(&live.name),
-                denied_tool_block(discovered, &live.name),
+                denied_tool_block(discovered, &live.name, policy_version),
                 opaque_candidate_lines(discovered, &live.name),
             ));
         }
@@ -764,7 +894,11 @@ fn build_tools_section(
                 }
             }
         }
-        emit_server_defaults(out, policy_version);
+        if policy_version >= ISOLATION_VERSION {
+            emit_workers(out);
+        } else {
+            emit_server_defaults(out, policy_version);
+        }
         for tool_entry in &tools {
             out.push_str(tool_entry);
             out.push('\n');
@@ -891,6 +1025,7 @@ fn build_fs_section(
     result: &CrossValidationResult,
     capability: &CapabilityProfile,
     workload: &WorkloadHashes,
+    isolated: bool,
 ) {
     out.push_str("    // === Filesystem ===\n");
     out.push_str("    filesystem {\n");
@@ -943,14 +1078,19 @@ fn build_fs_section(
                 if !written.insert(path.clone()) {
                     continue;
                 }
-                granted.push((PathBuf::from(&path), "read"));
+                let mode = if isolated && holds_programs(&path) {
+                    "exec"
+                } else {
+                    "read"
+                };
+                granted.push((PathBuf::from(&path), mode));
                 let glob = if path.contains('.') || Path::new(&path).is_file() {
                     path
                 } else {
                     format!("{path}/**")
                 };
                 out.push_str(&format!(
-                    "        allow \"{}\" mode=\"read\"\n",
+                    "        allow \"{}\" mode=\"{mode}\"\n",
                     escape_kdl_string(&glob)
                 ));
             }
@@ -968,7 +1108,7 @@ fn build_fs_section(
         ));
     }
 
-    build_runtime_seed_grants(out, workload, &mut granted);
+    build_runtime_seed_grants(out, workload, &mut granted, isolated);
 
     for (dir, _) in &granted {
         if is_in_tls_dir(Path::new(&tls_spelling(&dir.to_string_lossy()))) {
@@ -1015,6 +1155,13 @@ fn is_system_library_path(path: &str) -> bool {
         path.strip_prefix(root)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }) && !path.split('/').any(|component| component == "private")
+}
+
+/// Whether `path` is where the system keeps libraries and programs, which
+/// version 4 only loads and starts from a place granted with `exec`.
+fn holds_programs(path: &str) -> bool {
+    Path::new(path).starts_with("/usr/local/lib")
+        || (is_system_library_path(path) && !is_in_tls_dir(Path::new(&tls_spelling(path))))
 }
 
 /// The certificates and OpenSSL settings under `/etc/ssl` and `/etc/pki`.
@@ -1384,14 +1531,14 @@ impl SeedOrigin {
 /// equal to it or inside its subtree (a Landlock grant covers the
 /// subtree; the SBPL/DACL emitters map directories the same way) *and*
 /// that grant's mode covers what the new grant needs (`"write"` is
-/// read+write, so it covers either need; `"read"` covers only a read
-/// need — a read grant must not suppress a write-needed seed like
+/// read+write and `"exec"` read+execute, so each covers a read need;
+/// `"read"` covers nothing else — a read grant must not suppress a write-needed seed like
 /// `/dev/null`). Both sides canonicalize when they exist so a `/lib`
 /// symlink and its `/usr/lib` target dedupe.
 fn grant_covered(dir: &Path, granted: &[(PathBuf, &'static str)], need: &'static str) -> bool {
     let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     granted.iter().any(|(g, mode)| {
-        let mode_covers = *mode == "write" || need == "read";
+        let mode_covers = *mode == need || need == "read";
         let base = std::fs::canonicalize(g).unwrap_or_else(|_| g.clone());
         mode_covers && (canon == base || canon.starts_with(&base))
     })
@@ -1453,6 +1600,7 @@ fn build_runtime_seed_grants(
     out: &mut String,
     workload: &WorkloadHashes,
     granted: &mut Vec<(PathBuf, &'static str)>,
+    isolated: bool,
 ) {
     let homes = home_spellings();
     let mut grants = workload.interpreter.map_or(Vec::new(), |interpreter| {
@@ -1463,6 +1611,9 @@ fn build_runtime_seed_grants(
         mode: "read",
         origin: SeedOrigin::Helper(program.clone()),
     }));
+    if isolated {
+        grants = grants.into_iter().flat_map(with_execution).collect();
+    }
     let mut seeded = false;
     let mut withheld: Vec<PathBuf> = Vec::new();
     for grant in grants {
@@ -1496,6 +1647,11 @@ fn build_runtime_seed_grants(
             out.push_str(
                 "        // data/work directories cannot be inferred — grant those by hand.\n",
             );
+            if isolated {
+                out.push_str(
+                    "        // Programs and libraries need mode=\"exec\", and no tool may write there.\n",
+                );
+            }
             seeded = true;
         }
         granted.push((grant.dir.clone(), grant.mode));
@@ -1524,6 +1680,49 @@ fn build_runtime_seed_grants(
              \x20       // regenerate with --discovery-helper <command>.\n",
         );
     }
+    if isolated {
+        out.push_str(
+            "        // Starting a command also takes mode=\"exec\" on its program file and\n\
+             \x20       // `process { allow }` in the tool that starts it.\n",
+        );
+    }
+}
+
+/// What a seed needs in version 4, where reading a place does not include
+/// running what is there. Packages bring libraries and programs of their own;
+/// the rest of the folder with the server may be where it writes, which
+/// version 4 refuses beside `exec`.
+fn with_execution(grant: SeedGrant) -> Vec<SeedGrant> {
+    let is_packages = |dir: &Path| {
+        dir.file_name()
+            .is_some_and(|n| n == "node_modules" || n == "site-packages" || n == "dist-packages")
+    };
+    let runs = grant.mode == "read"
+        && match &grant.origin {
+            SeedOrigin::ResolvedExe(_)
+            | SeedOrigin::SpelledExe(_)
+            | SeedOrigin::ExeFile(_)
+            | SeedOrigin::Helper(_)
+            | SeedOrigin::VenvHome(_) => true,
+            SeedOrigin::Payload(_) => is_packages(&grant.dir),
+            SeedOrigin::PayloadFile(_) => false,
+            #[cfg(target_os = "linux")]
+            SeedOrigin::RuntimeFile(_) => holds_programs(&grant.dir.to_string_lossy()),
+        };
+    let mut out = Vec::new();
+    if let SeedOrigin::Payload(payload) = &grant.origin {
+        let packages = grant.dir.join("node_modules");
+        if packages.is_dir() {
+            out.push(SeedGrant {
+                dir: packages,
+                mode: "exec",
+                origin: SeedOrigin::Payload(payload.clone()),
+            });
+        }
+    }
+    let mode = if runs { "exec" } else { grant.mode };
+    out.insert(0, SeedGrant { mode, ..grant });
+    out
 }
 
 /// What the interpreter of the launch and its payload read.
@@ -2040,6 +2239,7 @@ fn build_network_section(
     out: &mut String,
     result: &CrossValidationResult,
     capability: &CapabilityProfile,
+    isolated: bool,
 ) {
     if !result.allowed.iter().chain(&result.warnings).any(|v| {
         v.case != VerdictCase::IntentOnly
@@ -2055,7 +2255,11 @@ fn build_network_section(
         "    {} a tool uses or may use the network — deny-all stays the\n",
         MarkerKind::NetworkOutbound.comment_head()
     ));
-    out.push_str("    // posture; declare each destination and port explicitly, e.g.\n");
+    out.push_str(if isolated {
+        "    // posture; declare each destination and port in the tool that needs it, e.g.\n"
+    } else {
+        "    // posture; declare each destination and port explicitly, e.g.\n"
+    });
     out.push_str("    //   network { allow host=\"<ip-or-name>\" proto=\"tcp\" port=<port> }\n");
     let datagram = detected_syscalls(capability, linux_syscalls::DATAGRAM);
     if !datagram.is_empty() {

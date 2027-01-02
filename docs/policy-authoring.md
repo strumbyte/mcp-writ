@@ -309,11 +309,18 @@ If discovery fails because credentials or other environment variables are absent
 
 The draft declares `policy version=2` unless you pass `--policy-version 3`. A v3 draft composes under the additive-by-default rules (`policy version=3` — additive by default, replace is explicit, below), so the draft writes `replace=#true` beside the `allow none=#true` that closes its tools, which v3 requires and v2 does not accept. `check` then reports `migration: null` for the v3 draft (no simulation to run). For a v2 draft with a tool that takes no path, the preview is `simulation_failed`: under v3 rules the bare `allow none=#true` no longer clears the grants in `defaults`. This is information only and changes neither the status nor the exit code; to move to version 3, generate the draft again with `--policy-version 3`.
 
+`--policy-version 4` writes a draft that runs tools with different permissions in separate processes (`policy version=4`, below). It differs from a v2 or v3 draft as follows.
+
+- The paths that the server needs to start are in `runtime`, not in `defaults`. The interpreter, libraries and packages such as `node_modules` get `mode="exec"`; the folder of the server itself gets `mode="read"`.
+- The `server` block has `workers "split"`. Give tools that share data in memory the same `worker="name"`. If loading the policy asks for `control`, name a tool there, as in `workers "split" control="read_file"`: its process then answers everything but tool calls. Take the one with the fewest permissions.
+- The only permission that the draft gives to a tool is `process { allow }`, where the tool was seen to start programs. Files and destinations are not guessed: a `// REVIEW:` note above each tool that needs them shows what to write. The example has `argument="name"` for a tool whose caller passes the path, and `argument=#false` for one that uses files its caller does not name.
+- For a command that starts the server as another process, such as `npx`, the draft has `runtime { process { allow } }`. That applies to every tool, so if you can, launch the server itself, as in `node server.js`, and remove that line.
+
 Check a generated draft for the following before adopting it as the base:
 
 - If `server` / `tool` entries are absent, add the actual tools you intend to use. Tools absent from the policy are denied.
-- If `defaults.filesystem` has no allowed paths, add the runtime files.
-- Give each tool marked `// REVIEW: tool-paths:` the data it may use, inside the tool: `filesystem { allow "/data/**" mode="read" }`. The draft closes every tool with `server-defaults { filesystem { allow none=#true } }`, so a path added only to `defaults.filesystem` does not reach a tool. On macOS and Windows add it in both places. A tool that you allow or add yourself, and that takes no path, needs `filesystem { require-path #false }`; the draft already writes this where the schema shows it.
+- If `defaults.filesystem` has no allowed paths, add the runtime files. In a version 4 draft they belong in `runtime { filesystem }`; version 4 refuses `defaults.filesystem`.
+- Give each tool marked `// REVIEW: tool-paths:` the data it may use, inside the tool: `filesystem { allow "/data/**" mode="read" }`. In a version 4 draft that is all, but write `argument=#false` on the `allow` for a file that the caller does not name, as the example in the draft does: without it, calls that name no path are denied. A version 2 or 3 draft closes every tool with `server-defaults { filesystem { allow none=#true } }`, so a path added only to `defaults.filesystem` does not reach a tool. On macOS and Windows add it in both places. A tool that you allow or add yourself, and that takes no path, needs `filesystem { require-path #false }`; the draft already writes this where the schema shows it.
 - Review the reasons in `REVIEW` / `WARNING` comments. Unbound handlers or tools without sufficient evidence may have no `side_effect`.
 - Review and retain `args_schema` and `tools-list-hash` obtained from live discovery. Do not invent a hash value.
 - A `// REVIEW: schema-unsupported: inputSchema uses unsupported schema features` comment means the discovered schema was **not** copied — write a reviewed `args_schema` yourself before relying on argument validation for that tool.
@@ -521,7 +528,7 @@ Version 4 declares which tools may share a process (a *worker*). **This build st
 - one worker is enough (every tool has the same permissions, or `workers "shared"` accepts the sum), or it runs without a container and the workers can be kept apart (below); and
 - the mechanism can enforce each tool's `network` rules (see the table below). In a container, a tool with a `network` `allow` or `inbound` is refused. What the whole server may reach goes into `runtime`.
 
-`self-test`, `dns-gate` and the proof-of-concept launchers accept versions 1–3 only. On Linux, `defaults.syscalls` must include `execve`, as before. The example below needs two workers. On Linux it starts once `defaults` has the syscalls of your server.
+`dns-gate` and the proof-of-concept launchers accept versions 1–3 only. `generate-policy --self-test` accepts a version 4 draft: its Auditor probes use the draft as it is, and its Warden probe runs the server as one process, without separating the tools. On Linux, `defaults.syscalls` must include `execve`, as before. The example below needs two workers. On Linux it starts once `defaults` has the syscalls of your server.
 
 ```kdl
 policy version=4

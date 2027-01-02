@@ -71,6 +71,9 @@ pub struct WorkloadHashes {
     /// Programs that the server starts itself, as named with
     /// `--discovery-helper`. Set by the caller, not by [`workload_hashes`].
     pub helpers: Vec<PathBuf>,
+    /// How the name of the launched program shows that it starts the server
+    /// as another process (`npx`, the Python of a Windows venv).
+    pub starts_server_as_child: Option<String>,
 }
 
 /// Where the command `name` is found on `PATH`, for
@@ -150,6 +153,7 @@ pub fn workload_hashes(
                 let launch_argv = resolution.into_argv(argv);
                 out.spelled_path = spelled_launch_path(argv0, &resolution).map(plain_path);
                 let exe = resolution.exe;
+                out.starts_server_as_child = crate::workload::starts_server_as_child(argv0, &exe);
                 out.interpreter_path = Some(plain_path(exe.clone()));
                 match analyzed.filter(|a| a.binds_launch_image) {
                     Some(a) if crate::workload::same_file(&a.path, &exe) => {

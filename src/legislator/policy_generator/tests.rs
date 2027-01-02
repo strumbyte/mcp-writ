@@ -2958,7 +2958,7 @@ fn call(kdl: &str, tool: &str, args: &str) -> Result<(), String> {
 
 #[test]
 fn a_draft_accepts_calls_to_tools_that_take_no_path() {
-    for version in [2, 3] {
+    for version in [2, 3, 4] {
         let kdl = draft_with_runtime_grants(version);
         assert_eq!(call(&kdl, "status", "{}"), Ok(()), "{kdl}");
         assert_eq!(
@@ -2971,7 +2971,7 @@ fn a_draft_accepts_calls_to_tools_that_take_no_path() {
 
 #[test]
 fn a_draft_does_not_hand_the_servers_own_grants_to_its_tools() {
-    for version in [2, 3] {
+    for version in [2, 3, 4] {
         let kdl = draft_with_runtime_grants(version);
         assert!(kdl.contains("allow \"/usr/lib/python3/**\""), "{kdl}");
         for (tool, args) in [
@@ -2994,14 +2994,21 @@ fn a_draft_opens_with_the_edits_it_names() {
         return;
     }
     use crate::policy::review::MarkerKind;
-    for version in [2, 3] {
+    for version in [2, 3, 4] {
         let kdl = draft_with_runtime_grants(version);
         let markers: Vec<&str> = kdl
             .lines()
             .filter(|l| l.contains(&MarkerKind::ToolPaths.comment_head()))
             .collect();
-        assert_eq!(markers.len(), 1, "only read_file takes a path: {kdl}");
-        let (_, block) = markers[0].split_once("e.g. ").unwrap();
+        // In version 4 a tool also needs the files that no caller names.
+        assert_eq!(markers.len(), if version == 4 { 2 } else { 1 }, "{kdl}");
+        let takes_path: Vec<&&str> = markers
+            .iter()
+            .filter(|l| l.contains("name a path"))
+            .collect();
+        assert_eq!(takes_path.len(), if version == 4 { 1 } else { 0 }, "{kdl}");
+        let marker = takes_path.first().map_or(markers[0], |l| **l);
+        let (_, block) = marker.split_once("e.g. ").unwrap();
         let lines: Vec<String> = kdl
             .lines()
             .map(|l| {
@@ -3020,6 +3027,135 @@ fn a_draft_opens_with_the_edits_it_names() {
         assert!(call(&kdl, "echo", r#"{"text":"hi"}"#).is_err());
         assert_eq!(call(&edited, "echo", r#"{"text":"hi"}"#), Ok(()));
     }
+}
+
+fn isolated_draft(
+    allowed: &[(Permission, &str)],
+    tools: &[ToolDefinition],
+    workload: &WorkloadHashes,
+) -> String {
+    let result = CrossValidationResult {
+        allowed: allowed
+            .iter()
+            .map(|(permission, tool)| make_verdict(permission.clone(), Some(tool), VerdictCase::A))
+            .collect(),
+        blocked: vec![],
+        warnings: vec![],
+    };
+    let cap = make_capability(
+        RiskFlags::default(),
+        &["read"],
+        vec![],
+        vec!["/usr/lib/libssl.so", "/etc/ssl/certs"],
+    );
+    generate_policy_with_version(&result, &cap, None, tools, workload, 4)
+}
+
+/// What the process of a tool may do beyond the server's own needs.
+#[test]
+fn a_version_4_draft_keeps_the_server_and_its_tools_apart() {
+    let kdl = isolated_draft(
+        &[
+            (Permission::ProcessExec, "build"),
+            (Permission::FileWrite, "build"),
+            (Permission::NetworkOutbound, "fetch"),
+            (Permission::FileRead, "fetch"),
+        ],
+        &[],
+        &WorkloadHashes::default(),
+    );
+    let policy = compose(&kdl, None).unwrap_or_else(|e| panic!("{e}\n{kdl}"));
+    assert_eq!(policy.fs.executable, ["/usr/lib/libssl.so"], "{kdl}");
+    assert_eq!(policy.fs.read_only, ["/etc/ssl/certs/**"], "{kdl}");
+    assert_eq!(policy.runtime_process, None, "{kdl}");
+    assert_eq!(policy.isolation.len(), 1, "{kdl}");
+    for (name, starts_programs, wants) in [
+        ("build", true, "mode=\"write\""),
+        ("fetch", false, "network { allow host="),
+    ] {
+        let tool = policy.tools.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(tool.process_exec_allowed, starts_programs, "{kdl}");
+        let (before, _) = kdl.split_once(&format!("tool \"{name}\"")).unwrap();
+        let note = before.rsplit("// Matched").next().unwrap();
+        assert!(note.contains(wants), "{name}: {kdl}");
+    }
+    assert!(!kdl.contains("server-defaults"), "{kdl}");
+    assert!(!kdl.contains("require-path"), "{kdl}");
+}
+
+/// Every argument that takes a path is named, each as a rule spells it.
+#[test]
+fn a_version_4_draft_names_the_arguments_that_take_paths() {
+    let copy = ToolDefinition {
+        name: "copy".into(),
+        description: "test".into(),
+        input_schema: Some(
+            r#"{"type":"object","properties":{"path":{"type":"string"},"file_path":{"type":"string"},"note":{"type":"string"}}}"#
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let kdl = isolated_draft(
+        &[(Permission::FileWrite, "copy")],
+        &[copy],
+        &WorkloadHashes::default(),
+    );
+    assert!(
+        kdl.contains(
+            r#"allow "/data/**" mode="write" argument="path" } }, and a line each for argument="file_path";"#
+        ),
+        "{kdl}"
+    );
+    compose(&kdl, None).unwrap_or_else(|e| panic!("{e}\n{kdl}"));
+}
+
+/// Version 4 refuses child processes, so a launcher needs them allowed.
+#[test]
+fn a_version_4_draft_lets_a_launcher_start_the_server() {
+    for (reason, allowed) in [
+        (None, None),
+        (Some("'npx' starts it".to_string()), Some(true)),
+    ] {
+        let workload = WorkloadHashes {
+            starts_server_as_child: reason.clone(),
+            ..Default::default()
+        };
+        let kdl = isolated_draft(&[(Permission::FileRead, "a")], &[], &workload);
+        let policy = compose(&kdl, None).unwrap_or_else(|e| panic!("{e}\n{kdl}"));
+        assert_eq!(policy.runtime_process, allowed, "{kdl}");
+        assert!(reason.is_none_or(|r| kdl.contains(&r)), "{kdl}");
+    }
+}
+
+/// The folder of a server may be where it writes, which version 4 refuses
+/// beside `exec`. The packages in it may bring libraries to load.
+#[test]
+fn a_version_4_draft_runs_programs_only_from_where_they_are_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for folder in ["node/bin", "app/node_modules", "app/dist"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for file in ["node/bin/node", "app/dist/index.js", "app/package.json"] {
+        std::fs::write(root.join(file), "{}").unwrap();
+    }
+    let workload =
+        node_launch_workload(&root.join("node/bin/node"), &root.join("app/dist/index.js"));
+    let kdl = isolated_draft(&[(Permission::FileRead, "a")], &[], &workload);
+    let mode_of = |folder: &str| {
+        let path = escape_kdl_string(&root.join(folder).to_string_lossy());
+        let start = format!("allow \"{path}\" mode=");
+        let line = kdl.lines().find_map(|l| l.trim().strip_prefix(&start));
+        line.map(str::to_string)
+    };
+    assert_eq!(mode_of("node/bin").as_deref(), Some("\"exec\""), "{kdl}");
+    assert_eq!(mode_of("app").as_deref(), Some("\"read\""), "{kdl}");
+    assert_eq!(
+        mode_of("app/node_modules").as_deref(),
+        Some("\"exec\""),
+        "{kdl}"
+    );
+    compose(&kdl, None).unwrap_or_else(|e| panic!("{e}\n{kdl}"));
 }
 
 /// Without a schema, only a tool that was seen to use files waits for paths.
@@ -4017,7 +4153,12 @@ fn a_link_to_a_command_is_allowed_beside_its_program() {
             ..Default::default()
         };
         let mut out = String::new();
-        build_runtime_seed_grants(&mut out, &workload, &mut vec![(granted.into(), "read")]);
+        build_runtime_seed_grants(
+            &mut out,
+            &workload,
+            &mut vec![(granted.into(), "read")],
+            false,
+        );
         out.contains(&format!("allow \"{}\"", helper.display()))
     };
     assert!(grants(&link, &prefix));

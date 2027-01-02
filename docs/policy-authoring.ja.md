@@ -207,11 +207,18 @@ mcp-writ generate-policy --live-discovery --output policy.discovered.kdl -- pyth
 
 草案は既定で `policy version=2` を宣言します。`--policy-version 3` を渡すと `version=3` の草案になり、後述の「`policy version=3` — 既定は追加、置換は明示」の加算既定の合成規則でそのまま読めます — v3 では必須で v2 では使えない `replace=#true` を、ツールを閉じる `allow none=#true` に併記します。v3 の草案に対する `check` は `migration: null`（シミュレーション対象外）を返します。パスを取らないツールを含む v2 の草案では、移行プレビューが `simulation_failed` になります。v3 の規則では、単独の `allow none=#true` が `defaults` の許可を消さなくなるためです。これは情報表示だけで、status も終了コードも変わりません。version 3 へ移るときは `--policy-version 3` で草案を生成し直してください。
 
+`--policy-version 4` を渡すと、権限の違うツールを別々のプロセスで動かす草案になります（後述の「`policy version=4`」）。v2・v3 の草案とは、次の点が違います。
+
+- サーバーの起動に必要なパスは `defaults` ではなく `runtime` に入ります。インタプリタ、ライブラリ、`node_modules` などのパッケージは `mode="exec"`、サーバー本体のフォルダーは `mode="read"` です。
+- `server` に `workers "split"` が付きます。メモリー上のデータを共有するツールがあれば、同じ `worker="名前"` を付けてください。読み込み時に `control` を求められたら、`workers "split" control="read_file"` のようにツール名を書きます。そのツールのプロセスが、ツール呼び出し以外に応答します。権限が最も少ないものを選んでください。
+- 草案がツールに与える権限は、プログラムを起動すると分かったツールの `process { allow }` だけです。ファイルと宛先は推測せず、必要なツールの上に、書き方の例を `// REVIEW:` で示します。呼び出し元がパスを渡すツールには `argument="名前"`、呼び出し元が指定しないファイルを使うツールには `argument=#false` を付けた例になります。
+- `npx` のようにサーバーを別のプロセスとして起動するコマンドでは、`runtime { process { allow } }` が入ります。これは全ツールに効くので、できれば `node server.js` のようにサーバーを直接起動し、この行を消してください。
+
 生成した草案を土台にする前に、次を確認します。
 
 - `server` / `tool` がない場合は、利用する実際のツールを追加する。ポリシーにないツールは拒否される。
-- `defaults.filesystem` に許可パスがない場合は、起動用ファイルを補う。
-- `// REVIEW: tool-paths:` の付いたツールには、使ってよいデータをツール内に足す（`filesystem { allow "/data/**" mode="read" }`）。草案は `server-defaults { filesystem { allow none=#true } }` で全ツールを閉じているため、`defaults.filesystem` に足すだけではツールに届かない。macOS と Windows では両方に足す。自分で許可または追加したツールがパスを取らない場合は `filesystem { require-path #false }` が要る（スキーマから分かるものには草案が付ける）。
+- `defaults.filesystem` に許可パスがない場合は、起動用ファイルを補う。v4 の草案では `runtime { filesystem }` に補う（v4 は `defaults.filesystem` を拒否する）。
+- `// REVIEW: tool-paths:` の付いたツールには、使ってよいデータをツール内に足す（`filesystem { allow "/data/**" mode="read" }`）。v4 の草案ではこれだけでよいが、呼び出し元が指定しないファイルには、草案の例のとおり `allow` に `argument=#false` を付ける。付けないと、パスを渡さない呼び出しが拒否される。v2・v3 の草案は `server-defaults { filesystem { allow none=#true } }` で全ツールを閉じているため、`defaults.filesystem` に足すだけではツールに届かない。macOS と Windows では両方に足す。自分で許可または追加したツールがパスを取らない場合は `filesystem { require-path #false }` が要る（スキーマから分かるものには草案が付ける）。
 - `REVIEW` / `WARNING` の理由を確認する。未束縛のハンドラや証拠不足のツールには、`side_effect` が付かないことがある。
 - ライブ検出で得た `args_schema` と `tools-list-hash` は内容を確認して引き継ぐ。手動で架空のハッシュを記入しない。
 - `// REVIEW: schema-unsupported: inputSchema uses unsupported schema features` というコメントは、検出したスキーマが**コピーされなかった**ことを示す — そのツールの引数検証に頼る前に、レビュー済みの `args_schema` を自分で書く。
@@ -421,7 +428,7 @@ v2 の文書を移行するには `policy version` を `3` に上げてから `m
 - 1ワーカーで足りる（全ツールの権限が同じか、`workers "shared"` で権限の合計を認めている）。または、コンテナを使わず、ワーカー同士を分離できる（下記）。
 - ツールごとに書いた `network` を、使う方式が強制できる（下の表）。コンテナの中では、ツールに `network` の `allow` か `inbound` があると拒否します。サーバー全体に許す宛先は `runtime` に書きます。
 
-`self-test`、`dns-gate`、試作用の起動コマンドが使えるのは v1〜v3 だけです。Linux では、これまでと同じく `defaults.syscalls` に `execve` が要ります。次の例は2ワーカーになります。Linux では、`defaults` にサーバーが使う syscall を書けば起動します。
+`dns-gate` と試作用の起動コマンドが使えるのは v1〜v3 だけです。`generate-policy --self-test` は v4 の草案にも使えます。Auditor の確認は草案のまま行い、Warden の確認はツールを分けずに1つのプロセスで行います。Linux では、これまでと同じく `defaults.syscalls` に `execve` が要ります。次の例は2ワーカーになります。Linux では、`defaults` にサーバーが使う syscall を書けば起動します。
 
 ```kdl
 policy version=4
