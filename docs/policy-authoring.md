@@ -653,6 +653,7 @@ How narrow the limit can be depends on the mechanism:
   - It carries only TCP, for `https://` and plain `http://` alike. UDP does not work, and an `allow` with `proto="udp"` or `proto="any"` is refused at launch. `allow host="*"` opens TCP only too, and mcp-writ warns about that when it loads the policy.
   - The proxy looks up host names. The worker itself cannot.
   - This machine can be reached only at a port that the policy names, as in `allow host="localhost" port=8080`, and through the proxy. Unlike on macOS, a `deny` for `127.0.0.1` or the like may stand beside it, and closes that address.
+  - The standard HTTP client of Go uses no proxy for `localhost`, `127.0.0.1` and `[::1]`, so it cannot reach this machine even at a port that is allowed. If you can change the program, set `Proxy` of its `http.Transport` to `http.ProxyURL` with the value of `HTTP_PROXY`.
   - Private addresses work as on macOS: only an address or a range that the policy names is open. `allow host="*"` with neither a `deny` nor a port opens private addresses too, but no port of this machine, not even one that is named beside it. Link-local addresses are never reached.
   - With `MCP_WRIT_WINDOWS_LPAC=1`, programs cannot use sockets, so the launch is refused.
 - Tools put together by `"shared"` or by the same `worker` name can all reach what one of them may.

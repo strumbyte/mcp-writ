@@ -54,6 +54,12 @@ fn answering_port(ip: IpAddr) -> u16 {
 
 #[tokio::test]
 async fn what_cannot_be_kept_behind_the_proxy_does_not_start() {
+    // It sets a variable that other tests read.
+    if crate::testutil::run_in_isolated_test_process(
+        "warden::windows_sandbox::tests::proxy::what_cannot_be_kept_behind_the_proxy_does_not_start",
+    ) {
+        return;
+    }
     // `allow host="*"` alone would bring capabilities that go around the proxy.
     let mut everything = only_to(&[]);
     everything.network.outbound.deny_all_others = false;
