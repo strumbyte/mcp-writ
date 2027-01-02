@@ -369,7 +369,7 @@ async fn two_processes_share_the_guest_namespace() {
     let two = slot.join(None).expect("a second process of the server");
     let (mut first, first_left) = start("one", "exit 23");
     first.guest_pid_namespace = Some(one);
-    let (mut second, second_left) = start("two", "read never; exit 24");
+    let (mut second, second_left) = start("two", "exec sleep 30");
     second.guest_pid_namespace = Some(two);
 
     assert_eq!(natural_exit(&mut first).await.code(), Some(23));
@@ -381,6 +381,8 @@ async fn two_processes_share_the_guest_namespace() {
     while !second_left.exists() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+    // `try_wait` also says `None` while it cleans up after an exit.
+    assert!(second.polled_exit_sweep().is_none());
     assert!(second.try_wait().unwrap().is_none());
     assert!(left(&first_left) && left(&second_left));
 
