@@ -55,9 +55,37 @@ pub(super) fn denial_of(
 ) -> Result<Option<String>, WardenError> {
     let denies = worker_files::denies(policy)
         .map_err(|e| WardenError::sandbox_setup(SandboxStage::Policy, e))?;
-    let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let covering = denies.into_iter().find(|deny| deny.covers_path(&real));
+    let places = places_on_the_way(path);
+    let covering = denies
+        .into_iter()
+        .find(|deny| places.iter().any(|place| deny.covers_path(place)));
     Ok(covering.map(|deny| deny.spelling))
+}
+
+/// `path`, every link that it leads through, and where it ends. A denied link
+/// denies what it leads to.
+fn places_on_the_way(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    /// As many as the kernel follows.
+    const LINKS: usize = 40;
+    let mut places = vec![path.to_path_buf()];
+    let mut next = path.to_path_buf();
+    for _ in 0..=LINKS {
+        let (Some(folder), Some(name)) = (next.parent(), next.file_name()) else {
+            break;
+        };
+        let Ok(folder) = folder.canonicalize() else {
+            break;
+        };
+        let place = folder.join(name);
+        let target = std::fs::read_link(&place);
+        places.push(place);
+        match target {
+            Ok(target) => next = folder.join(target),
+            Err(_) => break,
+        }
+    }
+    places.extend(path.canonicalize());
+    places
 }
 
 /// Whether [`add_file_rules`] could add its rules, without the cost of

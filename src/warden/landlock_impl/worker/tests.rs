@@ -142,3 +142,36 @@ fn the_list_of_name_servers_opens_only_for_names_and_without_a_deny() {
         assert_eq!(reason, format!("denied by '{deny}'"));
     }
 }
+
+#[test]
+fn a_denied_link_denies_what_it_leads_to() {
+    use std::os::unix::fs::symlink;
+    let root = ScratchDir::create("landlock-denied-link").unwrap();
+    let path = root.path().canonicalize().unwrap();
+    for folder in ["etc", "run", "other"] {
+        std::fs::create_dir(path.join(folder)).unwrap();
+    }
+    std::fs::write(path.join("run/real"), "").unwrap();
+    symlink("../run/second", path.join("etc/first")).unwrap();
+    symlink(path.join("run/real"), path.join("run/second")).unwrap();
+    symlink("loop", path.join("other/loop")).unwrap();
+    let denied = |deny: &str, file: &str| {
+        let deny = format!("{}/{deny}", path.display());
+        let policy = worker(&[], std::slice::from_ref(&deny));
+        let found = denial_of(&policy, &path.join(file)).unwrap();
+        assert!(found.iter().all(|found| *found == deny));
+        found.is_some()
+    };
+    for deny in ["etc/first", "etc/**", "run/second", "run/real", "run/**"] {
+        assert!(denied(deny, "etc/first"), "{deny}");
+    }
+    // The way leads past these, but not through them.
+    for deny in ["other/**", "etc/second", "run/first"] {
+        assert!(!denied(deny, "etc/first"), "{deny}");
+    }
+    // By its own name too, if the link is denied as it is written.
+    assert!(denied("etc/first", "run/real"));
+    assert!(!denied("etc/**", "run/real"));
+    assert!(denied("other/**", "other/loop"));
+    assert!(denied("etc/missing", "etc/missing"));
+}
