@@ -385,10 +385,10 @@ mod env;
 pub(crate) mod guest_pid_namespace;
 // OS-agnostic verdict core shared by the user-space egress proxies —
 // compiled only where a consumer exists (Linux unotify/namespaced,
-// macOS CONNECT proxy).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+// CONNECT proxy of macOS) and for the tests of that proxy.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod flow_gate;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) mod ip_eval;
 #[cfg(target_os = "linux")]
 mod landlock_impl;
@@ -423,21 +423,28 @@ pub(crate) mod select;
 #[cfg(target_os = "linux")]
 pub mod ebpf;
 
+/// The loopback CONNECT proxy of a process whose destinations are limited.
+/// Only macOS uses it so far; its tests run on every system.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
+pub(crate) mod connect_proxy;
+
 /// Loopback CONNECT proxy path for macOS (`mcp-writ macos-proxy-run`, and
 /// `run` for a version 4 process with limited destinations): SBPL pins outbound TCP to a loopback
 /// listener that evaluates name+IP destination rules and dials
 /// outward itself.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
-#[cfg_attr(target_os = "linux", allow(dead_code, unused_imports))] // its tests need only the proxy
+// Its tests on Linux need only the library.
+#[cfg_attr(target_os = "linux", allow(dead_code, unused_imports))]
 pub(crate) mod macos_proxy;
 
 /// Shared verdict helpers for the PR-11 command layer — `flow_gate`
 /// and `ip_eval` stay private modules; the types are the
 /// `pub(crate)` surface (Linux consumers reach them through
 /// `unotify`/`namespaced`'s own re-exports and in-warden paths).
-#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) use flow_gate::FlowGate;
-#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) use ip_eval::IpLayerEvaluator;
 
 /// `plan --image` records the egress correspondence table from the host

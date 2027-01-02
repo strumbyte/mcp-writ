@@ -158,7 +158,7 @@ pub struct RunningChild {
     /// macOS only: the process can reach the network only through it. It
     /// stays after it was stopped, for its numbers.
     #[cfg(target_os = "macos")]
-    pub(in crate::warden) connect_proxy: Option<super::super::macos_proxy::ConnectProxyRuntime>,
+    pub(in crate::warden) connect_proxy: Option<super::super::connect_proxy::ConnectProxyRuntime>,
 }
 
 pub(in crate::warden) enum RunningChildInner {

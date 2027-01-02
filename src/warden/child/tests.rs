@@ -422,7 +422,7 @@ async fn the_end_of_the_connect_proxy_is_a_loss_only_while_the_process_runs() {
             policy_ctx: None,
         };
         let policy = crate::policy::Policy::default();
-        crate::warden::macos_proxy::start(&policy, ctx).unwrap().1
+        crate::warden::connect_proxy::start(&policy, ctx).unwrap().1
     };
     let warden = crate::warden::Warden::new(crate::policy::Policy::default());
     let start = |script: &str| {

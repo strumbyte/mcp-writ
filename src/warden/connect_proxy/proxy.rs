@@ -5,8 +5,7 @@
 //! and either spliced to a real host socket or refused with a short
 //! HTTP status. The proxy is the destination-judgment point the audit
 //! contract names: `sandbox.network_denied` records come from *its*
-//! verdicts — kernel-level SBPL denies are unobservable and are
-//! covered by the report's limitation notes instead.
+//! verdicts; what the sandbox itself denies cannot be observed.
 //!
 //! Evaluation order mirrors the two-layer model:
 //!
@@ -195,7 +194,7 @@ impl ConnectProxy {
                     // path. Every other accept failure is fatal: return
                     // so the supervisor's proxy-loss arm kills the
                     // workload rather than stranding it without egress.
-                    if matches!(e.raw_os_error(), Some(libc::EMFILE) | Some(libc::ENFILE)) {
+                    if out_of_handles(&e) {
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                         continue;
                     }
@@ -551,6 +550,15 @@ const RESPONSE_502: &[u8] =
     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const RESPONSE_503: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Whether accepting a connection failed only because too many are open.
+fn out_of_handles(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::EMFILE, libc::ENFILE];
+    #[cfg(windows)]
+    let codes = [10024, 10055]; // WSAEMFILE, WSAENOBUFS
+    e.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
 
 /// Per-connection handler tasks owned by [`ConnectProxy::run`].
 /// Dropping the set aborts every handler — an aborted `run` future
@@ -1005,7 +1013,9 @@ async fn resolve_name(name: &str, port: u16) -> Option<Vec<IpAddr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::warden::macos_proxy::{PROXY_USER, base64_encode, expected_auth, is_protected_dest};
+    use crate::warden::connect_proxy::{
+        PROXY_USER, base64_encode, expected_auth, is_protected_dest,
+    };
 
     // ---------------------------------------------------------------
     // parse_connect_target — the CONNECT authority grammar

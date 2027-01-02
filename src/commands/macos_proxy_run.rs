@@ -52,9 +52,10 @@ mod imp {
     use crate::verifier::fail_on::{FailOn, NONE_STARTUP_WARNING};
     use crate::warden::FlowGate;
     use crate::warden::IpLayerEvaluator;
-    use crate::warden::macos_proxy::{
-        self, ConnectProxy, ConnectProxyConfig, ProxyEndpoint, ProxyStats, SpawnLiveness,
+    use crate::warden::connect_proxy::{
+        self, ConnectProxy, ConnectProxyConfig, ProxyEndpoint, ProxyStats,
     };
+    use crate::warden::macos_proxy::{self, SpawnLiveness};
 
     /// How the supervised run ended — the select arm that fired.
     enum RunExit {
@@ -600,7 +601,7 @@ mod imp {
             addr: listener
                 .local_addr()
                 .expect("bound listener has an address"),
-            token: macos_proxy::new_proxy_token(),
+            token: connect_proxy::new_proxy_token(), // nosemgrep: codacy.yaml.security.hard-coded-tokens
         };
         *endpoint_state.lock().unwrap() = Some(endpoint.addr);
 
@@ -619,7 +620,7 @@ mod imp {
         );
         let proxy = Arc::new(ConnectProxy::new(ConnectProxyConfig {
             listener,
-            expected_auth: macos_proxy::expected_auth(&endpoint.token),
+            expected_auth: connect_proxy::expected_auth(&endpoint.token),
             gate,
             grants,
             outbound: Arc::new(policy.network.outbound.clone()),
