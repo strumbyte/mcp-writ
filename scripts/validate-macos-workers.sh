@@ -26,6 +26,7 @@ network=(
     a_private_address_is_reached_only_where_a_rule_names_it
     a_program_started_by_a_shell_connects_only_to_where_its_tool_may
     servers_that_know_no_proxy_connect_only_to_where_they_may
+    no_service_of_the_system_connects_for_a_process_that_may_not
 )
 older="an_older_version_sees_no_other_process_and_copies_no_folder"
 

@@ -2217,7 +2217,12 @@ reproducible diagnostics only.
 - Signals forward to the workload's process group; the exit code
   propagates the child's. Policy-expression refusals exit 2.
 
-**Fixed limitations** (also in `--report.limitations`): TCP only (UDP
+**Fixed limitations** (also in `--report.limitations`): programs
+that have macOS (`trustd`) check certificates, such as those in Go, verify
+no server unless the policy says `system-certificate-check allow=#true` in
+`defaults.network` (version 3), which opens a way around the proxy —
+`trustd` fetches what the URLs in a certificate name, from any web server
+and for any program that asks; TCP only (UDP
 denied outright; a UDP-capable allow rule is unenforced and warned —
 and a `proto=udp`-only `localhost:port` rule emits no `remote tcp`
 rule at all, since SBPL cannot carry the proto qualifier and the emit
@@ -2639,6 +2644,7 @@ Policy files are written in [KDL](https://kdl.dev/). MCP Writ validates the poli
 | `tool` `worker` | Tools with the same name share a process |
 | `tool.filesystem` `allow` / `deny` `argument=` | Limits the rule to one argument; `#false` on an `allow` keeps every argument from naming the path |
 | `tool` `process { allow }`, `tool.network` `inbound allow=#true` | Starting child processes and accepting connections, both refused otherwise |
+| `network` `system-certificate-check allow=#true` | Lets programs have macOS check certificates although their destinations are limited, in `runtime` or a tool |
 
 [Writing a policy](policy-authoring.md#policy-version4--per-worker-permissions-early) has the rules and what each system can enforce, and [Moving a policy to version 4](policy-v4-migration.md) the way from an older policy.
 
@@ -2685,7 +2691,7 @@ Warden on Windows uses an AppContainer, not Landlock/seccomp. The default is a r
 
 | Control | Behavior |
 |---------|----------|
-| Outbound network (OS) | Coarse capability SIDs only (`internetClient`, `internetClientServer`, `privateNetworkClientServer`). There is **no** per-host or per-port filter at the AppContainer layer. Unrestricted egress (`allow host="*"`) without `inbound allow=#true` is **refused at launch**: `privateNetworkClientServer` also admits inbound connections, so the policy must permit them explicitly. With `policy version=4`, a worker that may connect gets no capability, and a proxy of its own limits hosts, addresses and ports, unless it may both reach every destination and accept connections (see [policy authoring](policy-authoring.md)). |
+| Outbound network (OS) | Coarse capability SIDs only (`internetClient`, `internetClientServer`, `privateNetworkClientServer`). There is **no** per-host or per-port filter at the AppContainer layer. Up to `policy version=3`, unrestricted egress (`allow host="*"`) without `inbound allow=#true` is **refused at launch**: `privateNetworkClientServer` also admits inbound connections, so the policy must permit them explicitly. With `policy version=4`, a worker that may connect needs no `inbound`: it gets no capability, and a proxy of its own limits hosts, addresses and ports, unless it may both reach every destination and accept connections (see [policy authoring](policy-authoring.md)). |
 | `defaults.network` allowlist + `deny host="*"` | **Rejected at policy load** under `appcontainer`. Choose OS deny-all (empty `allow` list) or OS unrestricted (`allow host="*"` / `deny_all_others=false`). Under `psec` the combination is expressible for bare IPv4 destinations only — other entry forms refuse; see below. |
 | Per-tool `network` | Auditor-only on every platform, including Windows. It inspects `tools/call` arguments; it does not mediate raw sockets. |
 | Filesystem paths | Comparison is **case-insensitive**. Ordinary Win32 spellings also fold the trailing dot/space run of a final component (`f...` and `f ` both name `f`), fold a single terminal dot in an intermediate component (`work.` names `work`; intermediate trailing spaces and multi-dot suffixes remain literal object names), and fold existing 8.3 short-name aliases to the on-disk long component for overlap/trusted-path decisions; verbatim `\\?\` components stay literal because Windows treats those spellings as distinct objects, and an alias that cannot be resolved fails closed. POSIX-style roots such as `/workspace` stay POSIX and are **not** rewritten to the current drive (`D:/workspace`). Per-tool `filesystem` is an Auditor check; AppContainer ACLs use the **global** filesystem lists. |
@@ -2714,7 +2720,7 @@ Warden on macOS uses `sandbox-exec` with a dynamically generated Seatbelt (SBPL)
 | Control | Behavior |
 |---------|----------|
 | Filesystem (OS) | `file-read*` / `file-write*` `subpath` rules generated from the **global** `defaults.filesystem` lists, plus fixed system paths and a per-launch private `TMPDIR`. `dir` and `dir/**` both grant the whole tree below `dir`. SBPL compares literal paths, so an `allow` with any other wildcard, such as `dir/*` or `/srv/*/data`, grants nothing at this layer. Per-tool `filesystem` is an Auditor check only. |
-| Outbound network (OS) | Deny-all mode (`deny host="*"`): only **loopback** TCP ports are expressible. Entries that resolve to a local port — `"443"`, `localhost:8080`, `*:443`, `127.0.0.1:80` — become `(remote tcp "localhost:PORT")` rules. A remote hostname such as `api.example.com` makes the spawn **fail** rather than silently map to localhost. A bare `localhost` with no port produces no OS rule. A rule that covers no TCP (`proto="udp"`) emits no `remote tcp` rule — SBPL cannot carry the proto qualifier, so the entry is skipped rather than widened. Unrestricted mode (`allow host="*"` / `deny_all_others=false`) emits a blanket `network-outbound` allow, plus `network-bind` when `inbound allow=#true`. |
+| Outbound network (OS) | Deny-all mode (`deny host="*"`): only **loopback** TCP ports are expressible. Entries that resolve to a local port — `"443"`, `localhost:8080`, `*:443`, `127.0.0.1:80` — become `(remote tcp "localhost:PORT")` rules. A remote hostname such as `api.example.com` makes the spawn **fail** rather than silently map to localhost. A bare `localhost` with no port produces no OS rule. A rule that covers no TCP (`proto="udp"`) emits no `remote tcp` rule — SBPL cannot carry the proto qualifier, so the entry is skipped rather than widened. Unrestricted mode (`allow host="*"` / `deny_all_others=false`) emits a blanket `network-outbound` allow, plus `network-bind` when `inbound allow=#true`. Only then does the process also reach the two services of macOS that connect for whoever asks: `mDNSResponder`, which looks up names, and `trustd`, which fetches what the URLs in a certificate name. In deny-all mode, a program that verifies certificates through macOS, such as one in Go, therefore trusts no server, not even one at an allowed local port. `system-certificate-check allow=#true` opens `trustd`, and with it that way out. |
 | Per-tool `network` / `filesystem` | Auditor-only (unlike Linux, where allowed tools' `filesystem` paths merge into the Landlock ruleset). Passing the Auditor does not prove the OS layer permits the access. |
 | Syscall policy | **Not applied.** SBPL has no seccomp-style syscall allowlist; `defaults.syscalls` has no OS effect on macOS. |
 | Other processes | The server cannot read the arguments, environment or program path of processes outside its launch. It still sees itself and the processes it starts. No policy setting changes this. |

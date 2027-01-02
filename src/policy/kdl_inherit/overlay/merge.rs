@@ -394,6 +394,11 @@ pub(in crate::policy::kdl_inherit) fn merge_into_policy(
         let (f, l) = decl.origin("defaults.network", file);
         prov.set("defaults.network.inbound", f, l);
     }
+    if decl.network_certificate_check {
+        base.network.system_certificate_check = overlay.network.system_certificate_check;
+        let (f, l) = decl.origin("defaults.network", file);
+        prov.set("defaults.network.system-certificate-check", f, l);
+    }
     crate::policy::sort_egress_rules(&mut base.network.outbound.egress_rules);
     {
         // Deny precedence can prune allows the union just added — or

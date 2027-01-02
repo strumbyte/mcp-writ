@@ -1796,6 +1796,57 @@ fn no_process_gets_names_looked_up() {
     assert!(end.success, "{}", end.stderr);
 }
 
+/// Two services of macOS connect for whoever asks them: one looks up names, the
+/// other fetches what the URLs in a certificate name. Only the tool that the
+/// policy lets have certificates checked reaches the second.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_service_of_the_system_connects_for_a_process_that_may_not() {
+    for (setting, check) in [("", false), ("system-certificate-check allow=#true", true)] {
+        let setup = Setup::new(&format!(
+            r#"workers "split" control="a"
+    tool "a" {{}}
+    tool "b" {{ network {{ allow host="localhost" port=9 argument=#false }} }}
+    tool "c" {{ network {{ allow host="192.0.2.1" argument=#false; {setting} }} }}"#
+        ));
+        if setup.mechanisms().is_empty() {
+            return;
+        }
+        let asks = [
+            ("com.apple.mDNSResponder", [false; 3]),
+            ("com.apple.dnssd.service", [false; 3]),
+            ("com.apple.trustd", [false, false, check]),
+            ("com.apple.trustd.agent", [false, false, check]),
+            // One that every process may use, or the others would prove nothing.
+            ("com.apple.logd", [true; 3]),
+        ];
+        let mut session = setup.start("sandbox-exec", &[]);
+        session.handshake().unwrap();
+        for (name, expected) in asks {
+            let outside = setup.say_outside(&format!("service {name}"));
+            record(&format!("service {name} outside: {outside}"));
+            for (tool, reached) in ["a", "b", "c"].into_iter().zip(expected) {
+                let (_, said) = session.call(tool, &dial(name).replace("dial", "service"));
+                assert_eq!(said == "ok", reached, "{name} in {tool}, {setting}: {said}");
+                assert!(!reached || outside == "ok", "{name}: {outside}");
+            }
+        }
+        // The library of a process with a proxy answers by itself, so only the
+        // others show whether a name is looked up.
+        let name = "example.com:80";
+        if setup.say_outside(&format!("lookup {name}")) == "ok" {
+            for tool in ["a", "b"] {
+                let (_, said) = session.call(tool, &dial(name).replace("dial", "lookup"));
+                assert_ne!(said, "ok", "lookup in {tool}");
+            }
+        } else {
+            record("SKIP: no names are looked up here");
+        }
+        let end = session.finish();
+        assert!(end.success, "{}", end.stderr);
+    }
+}
+
 /// The proxy carries only TCP, and nothing else lets a process out: a server
 /// outside this computer gets no datagram of it, or its answer does not arrive.
 /// The process that may reach everything and accept connections has no proxy.

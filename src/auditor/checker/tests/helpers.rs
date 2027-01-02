@@ -173,6 +173,7 @@ fn test_network_wildcard_denied_host() {
                 allow_specified: false,
                 scoped: Vec::new(),
                 inbound: None,
+                system_certificate_check: None,
             }),
             input_responses: InputResponsesMode::Auto,
             input_responses_specified: false,

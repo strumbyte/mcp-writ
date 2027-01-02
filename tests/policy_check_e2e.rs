@@ -1793,11 +1793,11 @@ async fn appcontainer_leaves_destinations_out_only_without_listening() {
             .find(|m| m.as_raw_str().contains(r#""appcontainer""#))
             .unwrap();
         let refusals = member(appcontainer, "refusals").as_raw_str();
-        assert_eq!(
-            refusals.contains("and no 'deny'"),
-            refused,
-            "{network}: {refusals}"
-        );
+        if refused {
+            assert!(refusals.contains("and no 'deny'"), "{network}: {refusals}");
+        } else {
+            assert_eq!(refusals, "[]", "{network}");
+        }
     }
 }
 

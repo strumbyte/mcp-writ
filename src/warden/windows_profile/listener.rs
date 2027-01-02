@@ -54,7 +54,7 @@ impl AppContainerSandbox {
             .map_err(|e| failed("no token of the AppContainer", &e))?;
         // A thread of its own: should it be unable to give the token back, no
         // other work runs on it.
-        std::thread::spawn(move || {
+        let thread = std::thread::Builder::new().spawn(move || {
             // SAFETY: the token is alive until this thread ends.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe { SetThreadToken(None, Some(HANDLE(token.as_raw_handle()))) }?;
@@ -63,10 +63,12 @@ impl AppContainerSandbox {
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe { SetThreadToken(None, None) }?;
             listeners
-        })
-        .join()
-        .unwrap_or_else(|_| Err(io::Error::other("its thread failed")))
-        .map_err(|e| failed("cannot be opened", &e))
+        });
+        thread
+            .map_err(|e| failed("cannot start its thread", &e))?
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("its thread failed")))
+            .map_err(|e| failed("cannot be opened", &e))
     }
 
     /// A token of this container without capabilities that a thread can take.

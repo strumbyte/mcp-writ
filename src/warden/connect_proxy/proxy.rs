@@ -128,6 +128,8 @@ pub(crate) struct ConnectProxyConfig {
 
 pub(crate) struct ConnectProxy {
     listeners: Vec<TcpListener>,
+    /// The listener that is asked first for the next connection.
+    next_listener: AtomicUsize,
     expected_auth: String,
     /// Pre-tunnel admission budget — stricter than the tunnel cap.
     handshake: Arc<tokio::sync::Semaphore>,
@@ -144,6 +146,7 @@ impl ConnectProxy {
     pub fn new(cfg: ConnectProxyConfig) -> Self {
         Self {
             listeners: cfg.listeners,
+            next_listener: AtomicUsize::new(0),
             expected_auth: cfg.expected_auth,
             handshake: Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_HANDSHAKES)),
             tunnel: Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_TUNNELS)),
@@ -168,11 +171,15 @@ impl ConnectProxy {
         self.run_until(std::future::pending()).await;
     }
 
-    /// The next connection to any of the listeners.
+    /// The next connection to any of the listeners. They take turns, so a busy
+    /// one does not keep the others waiting.
     async fn accept(&self) -> io::Result<TcpStream> {
         std::future::poll_fn(|cx| {
-            for listener in &self.listeners {
-                if let std::task::Poll::Ready(accepted) = listener.poll_accept(cx) {
+            let first = self.next_listener.load(Ordering::Relaxed);
+            for turn in 0..self.listeners.len() {
+                let at = (first + turn) % self.listeners.len();
+                if let std::task::Poll::Ready(accepted) = self.listeners[at].poll_accept(cx) {
+                    self.next_listener.store(at + 1, Ordering::Relaxed);
                     return std::task::Poll::Ready(accepted.map(|(stream, _peer)| stream));
                 }
             }
@@ -1381,8 +1388,6 @@ mod tests {
     // evaluate_ip — canonicalization, protected-dest, verdict
     // ---------------------------------------------------------------
 
-    /// A proxy instance wired for `evaluate_ip` — the listener only
-    /// needs to exist, never accept.
     #[test]
     fn only_a_lost_connection_keeps_the_proxy_running() {
         use io::ErrorKind::{ConnectionAborted, ConnectionReset, InvalidInput, PermissionDenied};
@@ -1394,6 +1399,8 @@ mod tests {
         }
     }
 
+    /// A proxy instance wired for `evaluate_ip` — the listener only
+    /// needs to exist, never accept.
     async fn proxy_for_test(outbound: OutboundPolicy) -> ConnectProxy {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let evaluator = crate::warden::IpLayerEvaluator::new_connect_proxy(&outbound).unwrap();
@@ -1414,6 +1421,29 @@ mod tests {
             this_machine: Vec::new(),
             stats: Arc::new(ProxyStats::default()),
         })
+    }
+
+    /// A program that keeps connecting to one address of the proxy does not
+    /// shut out what comes to the other.
+    #[tokio::test]
+    async fn a_busy_listener_does_not_starve_the_other() {
+        let mut proxy = proxy_for_test(OutboundPolicy::default()).await;
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        proxy.listeners.push(other);
+        let [busy, quiet] = [0, 1].map(|at: usize| proxy.listeners[at].local_addr().unwrap());
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            clients.push(TcpStream::connect(busy).await.unwrap());
+        }
+        clients.push(TcpStream::connect(quiet).await.unwrap());
+        for _ in 0..4 {
+            // The first stays busy.
+            clients.push(TcpStream::connect(busy).await.unwrap());
+            if proxy.accept().await.unwrap().local_addr().unwrap() == quiet {
+                return;
+            }
+        }
+        panic!("only the busy listener was served");
     }
 
     #[tokio::test]
