@@ -348,11 +348,10 @@ fn streams(ports: &[u16]) {
     });
     let mut sent = 0;
     while sent < all.len() {
-        let rest = &mut all[sent..];
+        let (rest, count) = (&mut all[sent..], parts.len() - sent);
         // Safety: everything the messages name is live for the call.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let n =
-            unsafe { libc::sendmmsg(stream.as_raw_fd(), rest.as_mut_ptr(), rest.len() as _, 0) };
+        let n = unsafe { libc::sendmmsg(stream.as_raw_fd(), rest.as_mut_ptr(), count as _, 0) };
         assert!(n > 0, "{}", io::Error::last_os_error());
         sent += n as usize;
     }
