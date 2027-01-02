@@ -23,9 +23,8 @@ use tokio::process::{Child, Command};
 use crate::error::WardenError;
 use crate::policy::Policy;
 use crate::warden::SpawnOptions;
+use crate::warden::connect_proxy::{ProxyEndpoint, apply_proxy_env};
 use crate::warden::macos_sandbox::{EgressProfile, PrivateTmpDir, SpawnLiveness};
-
-use super::{ProxyEndpoint, apply_proxy_env};
 
 /// The running workload plus the private `TMPDIR` guard that must
 /// outlive it — same ownership shape as `RunningChild`.

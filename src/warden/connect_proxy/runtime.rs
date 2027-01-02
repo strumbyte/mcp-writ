@@ -28,7 +28,7 @@ pub(crate) struct ConnectProxyRuntime {
     stats: Arc<ProxyStats>,
     /// Loaded into the process, which needs its file for as long as it runs.
     #[cfg(target_os = "macos")]
-    pub(crate) library: Option<super::library::Library>,
+    pub(crate) library: Option<crate::warden::macos_proxy::library::Library>,
 }
 
 /// Starts the proxy for a process that gets the rules of `policy`. Needs a
@@ -532,7 +532,7 @@ mod tests {
             });
         }
         let dir = crate::testutil::real_tempdir().unwrap();
-        let library = super::super::library::build_for_tests(dir.path());
+        let library = crate::warden::macos_proxy::library::build_for_tests(dir.path());
 
         let path = dir.path().join("audit.jsonl");
         let audit = AuditLogger::to_file(&path).unwrap();
@@ -646,19 +646,24 @@ for host, service, flags in [
                 Some(direct) => apply_worker_proxy_env(&mut cmd, &endpoint, direct),
                 None => apply_proxy_env(&mut cmd, &endpoint),
             }
-            let env: std::collections::HashMap<_, _> = cmd
-                .as_std()
-                .get_envs()
-                .map(|(key, value)| (key.to_str().unwrap(), value.map(|v| v.to_str().unwrap())))
-                .collect();
+            // On Windows two names that differ only in case are one variable.
+            let env = |wanted: &str| {
+                let same =
+                    |key: &str| key == wanted || cfg!(windows) && key.eq_ignore_ascii_case(wanted);
+                cmd.as_std()
+                    .get_envs()
+                    .find(|(key, _)| same(key.to_str().unwrap()))
+                    .map(|(_, value)| value.map(|v| v.to_str().unwrap()))
+            };
             for key in PROXY_ENV_VARS {
-                assert_eq!(env[key], Some("http://mcpwrit:t0ken@127.0.0.1:18099"));
+                let url = "http://mcpwrit:t0ken@127.0.0.1:18099";
+                assert_eq!(env(key), Some(Some(url)));
             }
-            let node = env.get("NODE_USE_ENV_PROXY").copied().flatten();
-            assert_eq!(node, worker.map(|_| "1"));
+            assert_eq!(env("NODE_USE_ENV_PROXY"), worker.map(|_| Some("1")));
             let direct = worker == Some(true);
             for key in ["no_proxy", "NO_PROXY"] {
-                assert_eq!(env[key], direct.then_some("localhost,127.0.0.1,::1"));
+                let around = direct.then_some("localhost,127.0.0.1,::1");
+                assert_eq!(env(key), Some(around));
             }
         }
     }

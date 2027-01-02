@@ -96,7 +96,7 @@ impl FlowGate {
     ///
     /// `#[cfg]`: only the CONNECT proxy can distinguish a literal-IP
     /// authority — the sockaddr/packet paths see addresses either way.
-    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+    #[cfg(any(target_os = "macos", test))]
     pub fn verdict_literal(&self, dest: IpAddr, proto: EgressProto, port: u16) -> IpVerdict {
         if self.logger.is_failed() {
             return IpVerdict::Deny {
@@ -286,10 +286,10 @@ mod tests {
         };
         FlowGate::new(
             // Per-platform evaluator constructor — `new` is the Linux
-            // (unotify) flavor; macOS's is `new_connect_proxy`.
+            // (unotify) flavor; the CONNECT proxy's is `new_connect_proxy`.
             #[cfg(target_os = "linux")]
             IpLayerEvaluator::new(&outbound).unwrap(),
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "linux"))]
             IpLayerEvaluator::new_connect_proxy(&outbound).unwrap(),
             std::sync::Arc::new(DynamicAllowList::new(16)),
             logger,

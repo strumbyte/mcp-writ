@@ -922,7 +922,7 @@ impl Warden {
                                  'run' starts",
                             )
                         })
-                        .and_then(|ctx| super::macos_proxy::start(&self.policy, ctx))
+                        .and_then(|ctx| super::connect_proxy::start(&self.policy, ctx))
                         .map_err(|e| ("the CONNECT proxy could not be started", e))?;
                     let proxy_port = started.0.addr.port();
                     let library = &mut connect_proxy.insert(started).1.library;
@@ -1033,7 +1033,7 @@ impl Warden {
                 let direct_loopback = rules
                     .iter()
                     .any(|r| r.allow && crate::policy::isolation::network::is_local_port(r));
-                super::macos_proxy::apply_worker_proxy_env(&mut cmd, &endpoint, direct_loopback);
+                super::connect_proxy::apply_worker_proxy_env(&mut cmd, &endpoint, direct_loopback);
                 runtime
             });
             if let Some(dir) = &opts.cwd {

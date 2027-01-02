@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use crate::audit_log::PolicyAuditContext;
 use crate::warden::plan;
 
-use super::ProxyStats;
+use crate::warden::connect_proxy::{PROXY_ENV_VARS, ProxyStats};
 
 /// Fixed limitations of the CONNECT-proxy route — surfaced in
 /// `--report` output and the docs. Keep in sync with `docs/guide*.md`
@@ -200,7 +200,7 @@ pub fn report_json(
                 p.member(
                     "env_vars",
                     nojson::array(|a| {
-                        for k in super::PROXY_ENV_VARS {
+                        for k in PROXY_ENV_VARS {
                             a.element(*k)?;
                         }
                         Ok(())
