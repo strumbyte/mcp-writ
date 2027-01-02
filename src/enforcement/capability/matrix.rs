@@ -341,6 +341,82 @@ pub const LINUX_NAMESPACED: MechanismCapability = MechanismCapability {
     ],
 };
 
+/// Linux, in a container or virtual machine: a supervisor beside the process
+/// makes its network calls, where it cannot have a network namespace.
+pub const LINUX_DESTINATIONS: MechanismCapability = MechanismCapability {
+    id: "linux-destinations",
+    os: "linux",
+    selected_by: "the runner of a container or Linux virtual machine, for each process of a \
+                  version 4 policy whose network rules Landlock cannot keep",
+    status: "adopted",
+    auto_candidate: false,
+    controls: &[
+        "os.privileges",
+        "os.fs",
+        "os.net.outbound",
+        "os.net.inbound",
+        "os.syscalls",
+        "os.ipc.unix",
+        "os.ipc.signal",
+    ],
+    layers: [
+        LayerCapability {
+            layer: "name",
+            os: Some("name-server-per-process"),
+            granularity: &["fqdn"],
+            transports: &["dns"],
+            note: "where a rule names a host, or every destination is allowed, what a process \
+                   sends to port 53 (UDP and TCP) goes to a name server of its own, which \
+                   answers by its rules; an allowed name opens the addresses it has, for this \
+                   process only and as long as the answer is valid; otherwise port 53 is like \
+                   any other",
+        },
+        LayerCapability {
+            layer: "ip",
+            os: Some("seccomp-user-notif"),
+            granularity: &["cidr", "literal-ip", "proto", "port"],
+            transports: &["tcp", "udp"],
+            note: "every call that can name a destination is reported to a supervisor, which \
+                   judges the address it read and makes the call itself on the socket of the \
+                   process: TCP at connect, UDP for every datagram; IPv4 and IPv6",
+        },
+    ],
+    transports: &["tcp", "udp", "dns"],
+    requires: &[
+        Requirement {
+            id: "seccomp-user-notif",
+            detail: "kernel >= 5.19, x86_64 or aarch64",
+        },
+        Requirement {
+            id: "pidfd_getfd",
+            detail: "a container engine allows it with `--cap-add SYS_PTRACE`, which `run-image` \
+                     adds where a policy needs it; the workload does not get the capability",
+        },
+        Requirement {
+            id: "process_vm_readv",
+            detail: "reads the addresses, and the data of UDP, from the memory of the process",
+        },
+    ],
+    optional: &[],
+    deficiencies: &[
+        "DoT/DoH bypasses name-layer enforcement — IP rules still apply",
+        "several names can share an address — a name opens the addresses it has",
+        "no io_uring, raw sockets, MPTCP or TCP Fast Open; `allow unix=` opt-ins refuse",
+        "no inbound listen",
+        "every datagram and every `sendmsg` costs a switch to the supervisor; `read` and `write` \
+         on a connected socket do not",
+    ],
+    select: "destination limits for each tool inside a container or virtual machine",
+    refuse: &[
+        "`pidfd_getfd`, `process_vm_readv` or seccomp notifications are not available — refused, \
+         with how to start the container",
+        "a rule names a Unix socket, or port 53 beside a rule with a name",
+        "a rule allows a name, or denies one while the process could ask a name server by \
+         itself, and no name server of /etc/resolv.conf can be reached",
+        "the supervisor ends while the process runs — the process is stopped",
+    ],
+};
+
 /// Linux opt-in: cgroup-eBPF socket-addr hooks (privileged).
 pub const LINUX_EBPF: MechanismCapability = MechanismCapability {
     id: "linux-ebpf",
@@ -766,6 +842,7 @@ pub const MECHANISMS: &[MechanismCapability] = &[
     LINUX_UNOTIFY,
     LINUX_NAMESPACED,
     LINUX_EBPF,
+    LINUX_DESTINATIONS,
     MACOS_SBPL,
     MACOS_CONNECT_PROXY,
     WINDOWS_APPCONTAINER,

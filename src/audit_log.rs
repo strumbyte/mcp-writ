@@ -501,6 +501,15 @@ impl AuditLogger {
         }
     }
 
+    /// Until the result is dropped, the log takes nothing, like one whose
+    /// writer does not get on.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn hold(&self) -> impl Drop + use<> {
+        let slots = self.inner.event_slots.clone();
+        let free = slots.available_permits() as u32;
+        slots.try_acquire_many_owned(free).expect("they are free")
+    }
+
     /// Enqueue a record that must precede the protected action it
     /// authorizes: under fail-closed this waits on `send().await` so
     /// saturation is backpressure rather than a silently dropped

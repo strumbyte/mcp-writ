@@ -281,6 +281,26 @@ impl<'a> PreparedLaunch<'a> {
                         }
                         warden.set_linux_selection(selection);
                     }
+                    if warden.guest_entrypoint
+                        && policy.uses_isolation()
+                        && sandbox_skip_reason.is_none()
+                        && crate::policy::isolation::network::needs_supervisor(warden.policy())
+                    {
+                        use crate::warden::{destinations, select, siblings};
+                        let route = destinations::Route::new(
+                            warden.policy(),
+                            select::resolv_conf_upstream(),
+                        );
+                        let refused = destinations::violations(warden.policy(), &route)
+                            .into_iter()
+                            .next()
+                            .or_else(destinations::unavailable)
+                            .or_else(siblings::reaching_refusal);
+                        if let Some(reason) = refused {
+                            linux_refusal.get_or_insert_with(|| named(reason));
+                        }
+                        warden.destinations = Some(route);
+                    }
                     if apart
                         && sandbox_skip_reason.is_none()
                         && warden.linux_selected_mechanism()
@@ -472,11 +492,18 @@ impl<'a> PreparedLaunch<'a> {
             let wardens = std::iter::once(&self.warden);
             let wardens = wardens.chain(self.workers.iter().map(|w| &w.warden));
             let mut dead: Vec<String> = Vec::new();
-            for policy in wardens.map(Warden::policy) {
+            for warden in wardens {
+                let policy = warden.policy();
+                // A supervisor keeps the network rules.
+                let supervised = warden.destinations.is_some();
                 let found = [
-                    select::dead_udp_allows_without_selection(policy),
+                    if supervised {
+                        Vec::new()
+                    } else {
+                        select::dead_udp_allows_without_selection(policy)
+                    },
                     select::dead_fs_grants_without_selection(policy),
-                    select::dropped_landlock_controls_without_selection(policy),
+                    select::dropped_landlock_controls_without_selection(policy, supervised),
                 ];
                 for reason in found.into_iter().flatten() {
                     // What the whole server may do is in each process.

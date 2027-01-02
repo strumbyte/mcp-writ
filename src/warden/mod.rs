@@ -378,6 +378,8 @@ fn lifetime_grant(
 pub(crate) mod cgroup;
 mod child;
 pub(crate) mod cleanup_executor;
+#[cfg(target_os = "linux")]
+pub(crate) mod destinations;
 mod env;
 #[cfg(target_os = "linux")]
 pub(crate) mod guest_pid_namespace;
@@ -584,6 +586,9 @@ pub struct Warden {
     /// The process is one of several of a server.
     #[cfg(target_os = "linux")]
     pub(crate) apart: bool,
+    /// Limits the destinations of the process with a supervisor.
+    #[cfg(target_os = "linux")]
+    pub(crate) destinations: Option<destinations::Route>,
     /// The file grants it shares with the other processes of its server.
     #[cfg(windows)]
     pub(crate) shared_grants: Option<std::sync::Arc<SharedGrants>>,
@@ -668,6 +673,8 @@ impl Warden {
             pinned_launch: false,
             #[cfg(target_os = "linux")]
             apart: false,
+            #[cfg(target_os = "linux")]
+            destinations: None,
             #[cfg(windows)]
             shared_grants: None,
             #[cfg(target_os = "linux")]
@@ -731,7 +738,24 @@ impl Warden {
     /// evidence; `None` for callers that never selected.
     #[cfg(target_os = "linux")]
     fn mechanism_record(&self) -> Option<crate::execution::MechanismSelection> {
-        self.linux_selection.as_ref().map(|s| s.to_record())
+        let Some(route) = &self.destinations else {
+            return self.linux_selection.as_ref().map(|s| s.to_record());
+        };
+        Some(crate::execution::MechanismSelection {
+            requested: "auto",
+            selected: Some(crate::enforcement::capability::LINUX_DESTINATIONS.id),
+            reason: Some(
+                "Landlock limits destinations only to ports of TCP; a supervisor judges the rest"
+                    .to_string(),
+            ),
+            missing: Vec::new(),
+            violations: Vec::new(),
+            dns_upstream: route.upstream.map(|upstream| upstream.to_string()),
+            probe: None,
+            namespaced: None,
+            connect_proxy: None,
+            destinations: None,
+        })
     }
 
     /// On macOS only a process behind the CONNECT proxy has more to say
@@ -753,6 +777,7 @@ impl Warden {
                 probe: None,
                 namespaced: None,
                 connect_proxy: None,
+                destinations: None,
             })
     }
 
@@ -896,6 +921,13 @@ impl Warden {
                 dry_run,
                 self.mechanism_record(),
             );
+        }
+        #[cfg(target_os = "linux")]
+        if self.destinations.is_some() && sandbox_skip.is_none() {
+            let mut plan =
+                plan::build_plan_supervised(&self.policy, opts, dry_run, self.guest_entrypoint);
+            plan.mechanism = self.mechanism_record();
+            return plan;
         }
         let mut plan = plan::build_plan(
             &self.policy,

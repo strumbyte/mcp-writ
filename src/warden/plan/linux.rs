@@ -111,7 +111,7 @@ pub(crate) fn os_controls(
             let abi = super::super::landlock_impl::kernel_abi();
             let deny_all = policy.network.outbound.deny_all_others;
             if deny_all {
-                planned("os.ipc.unix", ControlLayer::Os, "seccomp+landlock-scope")
+                planned("os.ipc.unix", ControlLayer::Os, PINNED_UNIX)
             } else if abi >= 6 {
                 let mut c = planned("os.ipc.unix", ControlLayer::Os, "landlock-scope");
                 c.reason = Some(
@@ -229,9 +229,10 @@ fn failed_landlock_fact(snap: &linux_spawn::ApplySnapshot) -> Option<Restriction
 /// The fixed pipeline stage a control's mechanism occupies — same order
 /// as `linux_spawn::apply_in_child`. Controls with no stage mapping get
 /// an `Unknown` observation rather than a guessed success.
-fn linux_control_stage(id: &str) -> Option<u8> {
+fn linux_control_stage(c: &PlannedControl) -> Option<u8> {
     use super::super::linux_spawn::stage;
-    match id {
+    match c.id {
+        "os.net.outbound" if c.mechanism == SUPERVISED => Some(stage::UNOTIFY),
         "os.privileges" => Some(stage::NO_NEW_PRIVS),
         "os.fs" | "os.net.outbound" | "os.ipc.signal" => Some(stage::LANDLOCK),
         "os.syscalls" | "os.ipc.unix" => Some(stage::SECCOMP),
@@ -246,7 +247,7 @@ fn linux_control_observation(
     spawn_err: Option<&std::io::Error>,
     requested_rights: Option<&str>,
 ) -> EnforcementObservation {
-    let Some(my_stage) = linux_control_stage(c.id) else {
+    let Some(my_stage) = linux_control_stage(c) else {
         return observation(
             c.id,
             ControlState::Unknown,
@@ -314,7 +315,7 @@ fn linux_control_observation(
         // (e.g. execve ENOENT) does not undo the apply — the reason
         // names it so a verified control is never read as a live launch.
         let (state, restriction, mut reason) =
-            linux_stage_outcome(policy, c.id, snap, requested_rights);
+            linux_stage_outcome(policy, c, snap, requested_rights);
         if let Some(e) = spawn_err {
             reason.push_str(&format!("; the spawn itself then failed: {e}"));
         }
@@ -414,11 +415,21 @@ fn linux_stage_failure_reason(snap: &linux_spawn::ApplySnapshot) -> String {
 /// deny-all) and the ABI the scope rights need (v6).
 fn linux_stage_outcome(
     policy: &Policy,
-    id: &str,
+    c: &PlannedControl,
     snap: &linux_spawn::ApplySnapshot,
     requested_rights: Option<&str>,
 ) -> (ControlState, Option<RestrictionLevel>, String) {
     use super::super::linux_spawn::landlock_level;
+    let id = c.id;
+    if c.mechanism == SUPERVISED {
+        return (
+            ControlState::Verified,
+            None,
+            "the filter that reports every call with a destination was installed in the \
+             child's pre_exec, and the supervisor holds its listener"
+                .to_string(),
+        );
+    }
     // The kernel-reported level is a fact of the launch's Landlock
     // apply; only controls whose mechanism consults it carry the fact.
     // Mechanisms that never query Landlock record none.
@@ -445,7 +456,8 @@ fn linux_stage_outcome(
         // the ABI v6 scope. The stage verifies the seccomp apply; the
         // Landlock level carries the scope half.
         "os.ipc.unix" => {
-            let deny_all = policy.network.outbound.deny_all_others;
+            // A supervised process has the pin whatever its posture.
+            let deny_all = c.mechanism == PINNED_UNIX;
             let pin = if deny_all {
                 "the socket()/socketpair() family pins are verified"
             } else {
@@ -732,6 +744,47 @@ pub(crate) fn os_egress_layer_status(
     crate::enforcement::capability::LINUX_NATIVE.egress_status()
 }
 
+/// The mechanism of `os.net.outbound` where a supervisor keeps it.
+const SUPERVISED: &str = "seccomp-notify";
+/// The mechanism of `os.ipc.unix` where the filter allows no such socket.
+const PINNED_UNIX: &str = "seccomp+landlock-scope";
+
+/// The controls of a process whose destinations a supervisor limits.
+pub(crate) fn os_controls_supervised(policy: &Policy) -> Vec<PlannedControl> {
+    let mut v = os_controls(policy, WindowsNativeMechanism::AppContainer);
+    for c in &mut v {
+        match c.id {
+            "os.net.outbound" => {
+                *c = planned(c.id, ControlLayer::Os, SUPERVISED);
+                c.reason = Some(
+                    "a supervisor judges every TCP and UDP destination by name, address and \
+                     port, and makes the call itself"
+                        .to_string(),
+                );
+            }
+            "os.ipc.unix" => {
+                *c = planned(c.id, ControlLayer::Os, PINNED_UNIX);
+                c.reason = Some("only connected pairs of sockets can be made".to_string());
+            }
+            _ => {}
+        }
+    }
+    v
+}
+
+pub(crate) fn os_limitations_supervised(out: &mut Vec<String>) {
+    for l in [
+        "encrypted name lookups (DoT, DoH) are judged as connections to the server that answers \
+         them",
+        "several names can share an address: a name opens the addresses it has, not the service \
+         behind it",
+        "an unconnected UDP socket receives from everyone who knows its port, as on any system",
+        "the supervisor is a hard dependency: the process is stopped if it ends",
+    ] {
+        out.push(l.to_string());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PR-16 — the namespaced route's plan pieces
 // ---------------------------------------------------------------------------
@@ -963,7 +1016,22 @@ pub(crate) fn os_egress_layer_status_namespaced() -> (EgressLayerStatus, EgressL
 pub(crate) fn egress_layers_namespaced_plan(
     policy: &Policy,
 ) -> crate::enforcement::EgressLayersPlan {
-    let (name, ip) = os_egress_layer_status_namespaced();
+    egress_layers_of(policy, os_egress_layer_status_namespaced())
+}
+
+pub(crate) fn egress_layers_supervised_plan(
+    policy: &Policy,
+) -> crate::enforcement::EgressLayersPlan {
+    egress_layers_of(
+        policy,
+        crate::enforcement::capability::LINUX_DESTINATIONS.egress_status(),
+    )
+}
+
+fn egress_layers_of(
+    policy: &Policy,
+    (name, ip): (EgressLayerStatus, EgressLayerStatus),
+) -> crate::enforcement::EgressLayersPlan {
     crate::enforcement::EgressLayersPlan {
         default_action: if policy.network.outbound.deny_all_others {
             "deny_all"

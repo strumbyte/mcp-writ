@@ -697,6 +697,8 @@ async fn run_image_inner_with_engine(
     })?;
     let workers = crate::policy::isolation::launch::workers(&bound, &guest_target)
         .map_err(|e| e.to_string())?;
+    let limits_destinations =
+        crate::policy::isolation::launch::needs_supervisor(&bound, &guest_target);
     rec.policy = bound.audit_context().ok();
     rec.tools = bound
         .tools
@@ -912,7 +914,9 @@ async fn run_image_inner_with_engine(
     // that cannot produce a guest report is refused before the container
     // launches.
     rec.stage = "check runner capability";
-    if let Some(detail) = guest_report::workers_refusal(runner_caps.as_ref(), workers.len()) {
+    let refusal = guest_report::workers_refusal(runner_caps.as_ref(), workers.len())
+        .or_else(|| guest_report::destinations_refusal(runner_caps.as_ref(), limits_destinations));
+    if let Some(detail) = refusal {
         rec.observe(
             "launch.runner",
             ControlState::Failed,
@@ -1220,6 +1224,12 @@ async fn run_image_inner_with_engine(
         // inside that gap would leave a detached, unnameable unit. The
         // launch id is a fresh uuid, making the name unique per launch.
         unit_name: Some(unit_name(rec.launch_id)),
+        // The runner says what is missing where another engine needs more.
+        allow_ptrace: limits_destinations
+            && matches!(
+                rec.target.engine,
+                Some(crate::execution::EngineName::Docker | crate::execution::EngineName::Podman)
+            ),
     };
     // The guest runner itself: a host-resolved binary is mounted
     // read-only over the image's entrypoint path — the bytes at that

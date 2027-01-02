@@ -2,9 +2,10 @@
 //! `SCM_RIGHTS` listener-fd handoff to the parent.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Write};
 use std::mem::size_of;
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 
 use crate::error::{SandboxStage, WardenError};
 use crate::warden::linux_spawn::LinuxSandboxBits;
@@ -25,8 +26,21 @@ union CmsgBuf {
 /// `program` was allocated in the parent — the child only reads it.
 pub(crate) struct UnotifyChild {
     program: Vec<libc::sock_filter>,
-    handoff: RawFd,
+    handoff: Handoff,
 }
+
+enum Handoff {
+    /// The child sends the fd. Its filter must not watch `sendmsg`.
+    Sent(RawFd),
+    /// A thread of the parent takes it: see [`enable_pulled`].
+    Pulled(OwnedFd),
+}
+
+/// Since Linux 5.19: once the supervisor has read a notification, only a
+/// fatal signal ends the wait for its answer. Without it a signal makes the
+/// kernel start the call again, and a supervisor that makes the calls itself
+/// would send the same data twice. Such a supervisor needs it.
+const FLAG_WAIT_KILLABLE_RECV: libc::c_ulong = 1 << 5;
 
 /// Parent side of the listener handoff — the other end of the
 /// socketpair. `recv_listener` collects the fd the child sent once
@@ -38,6 +52,10 @@ pub(in crate::warden) struct UnotifyParent {
 /// `seccomp(SECCOMP_SET_MODE_FILTER, NEW_LISTENER, prog)` — returns the
 /// notification listener fd. Syscall-only; safe in `pre_exec`.
 pub(super) fn install_listener(program: &[libc::sock_filter]) -> io::Result<RawFd> {
+    install(program, 0)
+}
+
+fn install(program: &[libc::sock_filter], flags: libc::c_ulong) -> io::Result<RawFd> {
     let fprog = libc::sock_fprog {
         len: program.len() as libc::c_ushort,
         filter: program.as_ptr() as *mut libc::sock_filter,
@@ -49,7 +67,7 @@ pub(super) fn install_listener(program: &[libc::sock_filter]) -> io::Result<RawF
         libc::syscall(
             libc::SYS_seccomp,
             libc::SECCOMP_SET_MODE_FILTER,
-            libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
+            libc::SECCOMP_FILTER_FLAG_NEW_LISTENER | flags,
             &fprog,
         )
     };
@@ -59,9 +77,29 @@ pub(super) fn install_listener(program: &[libc::sock_filter]) -> io::Result<RawF
     Ok(fd as RawFd)
 }
 
+/// Whether this kernel has [`FLAG_WAIT_KILLABLE_RECV`]. Installs nothing.
+pub(in crate::warden) fn knows_killable_wait() -> io::Result<()> {
+    let flags = libc::SECCOMP_FILTER_FLAG_NEW_LISTENER | FLAG_WAIT_KILLABLE_RECV;
+    let nothing = std::ptr::null::<libc::sock_fprog>();
+    // Safety: the kernel looks at the flags first, and then finds no filter.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            flags,
+            nothing,
+        )
+    };
+    match io::Error::last_os_error() {
+        e if e.raw_os_error() == Some(libc::EFAULT) => Ok(()),
+        e => Err(e),
+    }
+}
+
 /// Send `listener` over `sock` as `SCM_RIGHTS` ancillary data (one
 /// dummy byte of payload). No allocation; `pre_exec`-safe.
-pub(super) fn send_listener(sock: RawFd, listener: RawFd) -> io::Result<()> {
+pub(in crate::warden) fn send_listener(sock: RawFd, listener: RawFd) -> io::Result<()> {
     let mut byte = [0u8; 1];
     let iov = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
@@ -101,8 +139,16 @@ impl UnotifyChild {
     /// child's copy — the fd survives in the parent, and the filter's
     /// notification state survives `exec`.
     pub(crate) fn apply(&self) -> io::Result<()> {
-        let listener = install_listener(&self.program)?;
-        let sent = send_listener(self.handoff, listener);
+        let (listener, sent) = match &self.handoff {
+            Handoff::Sent(sock) => {
+                let listener = install_listener(&self.program)?;
+                (listener, send_listener(*sock, listener))
+            }
+            Handoff::Pulled(sock) => {
+                let listener = install(&self.program, FLAG_WAIT_KILLABLE_RECV)?;
+                (listener, offer(sock.as_raw_fd(), listener))
+            }
+        };
         // Closing our copy is safe: the parent holds a reference from
         // SCM_RIGHTS and the kernel keeps the notification object
         // alive for the filter. A send failure still reports below.
@@ -162,7 +208,7 @@ pub(in crate::warden) fn enable_unotify(
     }
     bits.unotify = Some(UnotifyChild {
         program,
-        handoff: pair[0],
+        handoff: Handoff::Sent(pair[0]),
     });
     // Safety: `pair[1]` is a live fd owned by this call.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -246,6 +292,123 @@ impl UnotifyParent {
             }
             let listener = libc::CMSG_DATA(cmsg).cast::<RawFd>().read_unaligned();
             Ok(File::from_raw_fd(listener))
+        }
+    }
+}
+
+/// Tells the parent which fd to take, and waits until it has. Plain `read`
+/// and `write`: the filter already watches `sendmsg`. No allocation.
+fn offer(sock: RawFd, listener: RawFd) -> io::Result<()> {
+    let mut said = [0u8; 8];
+    said[..4].copy_from_slice(&std::process::id().to_ne_bytes());
+    said[4..].copy_from_slice(&listener.to_ne_bytes());
+    // Safety: `said` is live for the call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe { libc::write(sock, said.as_ptr().cast(), said.len()) } != said.len() as isize {
+        return Err(io::Error::last_os_error());
+    }
+    let mut errno = [0u8; 4];
+    loop {
+        // Safety: `errno` is live for the call.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let n = unsafe { libc::read(sock, errno.as_mut_ptr().cast(), errno.len()) };
+        if n == errno.len() as isize {
+            break;
+        }
+        let e = io::Error::last_os_error();
+        if n < 0 && e.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(io::Error::from_raw_os_error(libc::EPIPE));
+    }
+    match i32::from_ne_bytes(errno) {
+        0 => Ok(()),
+        errno => Err(io::Error::from_raw_os_error(errno)),
+    }
+}
+
+/// Parent side of [`enable_pulled`].
+pub(in crate::warden) struct UnotifyPull<T> {
+    sock: std::sync::Arc<UnixStream>,
+    thread: Option<std::thread::JoinHandle<io::Result<T>>>,
+}
+
+/// Arms `program` like [`enable_unotify`], for a filter that watches
+/// `sendmsg` too: the child cannot send the listener then, as nobody would
+/// answer the notification. It waits in `pre_exec` instead, until a thread of
+/// this process has taken the fd with `pidfd_getfd` and `start` has returned.
+/// So the program runs only if there is somebody to answer its calls.
+pub(in crate::warden) fn enable_pulled<T: Send + 'static>(
+    bits: &mut LinuxSandboxBits,
+    program: Vec<libc::sock_filter>,
+    start: impl FnOnce(OwnedFd) -> io::Result<T> + Send + 'static,
+) -> io::Result<UnotifyPull<T>> {
+    let (ours, childs) = UnixStream::pair()?;
+    let ours = std::sync::Arc::new(ours);
+    let thread = std::thread::Builder::new()
+        .name("unotify-handoff".to_string())
+        .spawn({
+            let ours = ours.clone();
+            move || {
+                let _closes = Closes(&ours);
+                take_offered(&ours, start)
+            }
+        })?;
+    bits.unotify = Some(UnotifyChild {
+        program,
+        handoff: Handoff::Pulled(childs.into()),
+    });
+    Ok(UnotifyPull {
+        sock: ours,
+        thread: Some(thread),
+    })
+}
+
+/// Ends the wait of the child, also after a panic.
+struct Closes<'a>(&'a UnixStream);
+
+impl Drop for Closes<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+fn take_offered<T>(
+    sock: &UnixStream,
+    start: impl FnOnce(OwnedFd) -> io::Result<T>,
+) -> io::Result<T> {
+    let (mut from, mut to) = (sock, sock);
+    let mut said = [0u8; 8];
+    from.read_exact(&mut said)?;
+    let pid = u32::from_ne_bytes([said[0], said[1], said[2], said[3]]);
+    let fd = u32::from_ne_bytes([said[4], said[5], said[6], said[7]]);
+    let started = super::notif::pin_child_fd(pid, u64::from(fd)).and_then(start);
+    let errno = match &started {
+        Ok(_) => 0,
+        Err(e) => e.raw_os_error().unwrap_or(libc::EIO),
+    };
+    to.write_all(&errno.to_ne_bytes())?;
+    started
+}
+
+impl<T> UnotifyPull<T> {
+    /// What `start` returned, once the child was started or was not.
+    /// `UnexpectedEof` means that the child did not get that far.
+    pub(in crate::warden) fn finish(mut self) -> io::Result<T> {
+        // Ends a thread that the child never told anything.
+        let _ = self.sock.shutdown(std::net::Shutdown::Read);
+        let thread = self.thread.take().expect("taken only here and in drop");
+        thread
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the listener handoff panicked")))
+    }
+}
+
+impl<T> Drop for UnotifyPull<T> {
+    fn drop(&mut self) {
+        let _ = self.sock.shutdown(std::net::Shutdown::Both);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }

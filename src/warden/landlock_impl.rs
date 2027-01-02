@@ -202,6 +202,17 @@ enum NetMode {
     /// handled (no netport rules are added for it): inbound listen is
     /// denied by default exactly as on the other routes.
     Ebpf,
+    /// A supervisor makes the allowed connects outside of this domain. No
+    /// port is opened here, so a connect that it did not make fails.
+    Supervised,
+}
+
+/// For a process whose destinations a supervisor limits.
+pub(super) fn create_landlock_ruleset_supervised(
+    policy: &Policy,
+    discovery: Option<&super::DiscoveryGrants>,
+) -> Result<LandlockBuild, WardenError> {
+    create_landlock_ruleset_inner(policy, NetMode::Supervised, discovery)
 }
 
 /// PR-09 variant for `namespaced-init`: the netport section keeps the
@@ -265,10 +276,55 @@ fn net_handle_set(
     namespaced_netports: Option<&Vec<u16>>,
 ) -> BitFlags<AccessNet> {
     match net_mode {
-        NetMode::Default => AccessNet::from_all(ABI::V4),
+        NetMode::Default | NetMode::Supervised => AccessNet::from_all(ABI::V4),
         NetMode::Namespaced if namespaced_netports.is_some() => AccessNet::from_all(ABI::V4),
         NetMode::Ebpf => AccessNet::BindTcp.into(),
         NetMode::Namespaced => BitFlags::EMPTY,
+    }
+}
+
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+fn resolv_conf_grant(state: ControlState, reason: String) -> ProcessGrant {
+    ProcessGrant {
+        subject: GrantSubject::Rule {
+            kind: "resolv-conf",
+            name: RESOLV_CONF.to_string(),
+        },
+        origin: GrantOrigin::Runtime,
+        state,
+        reason: Some(reason),
+    }
+}
+
+/// Lets the process read `/etc/resolv.conf`, and nothing beside it.
+fn add_resolv_conf(
+    ruleset: RulesetCreated,
+    read_access: BitFlags<AccessFs>,
+    grants: &mut Vec<ProcessGrant>,
+    reason: &str,
+) -> Result<RulesetCreated, WardenError> {
+    let mut grant = |state, reason| grants.push(resolv_conf_grant(state, reason));
+    match PathFd::new(RESOLV_CONF) {
+        Ok(fd) => {
+            let ruleset = ruleset
+                .add_rule(path_beneath(fd, read_access)?)
+                .map_err(|e| {
+                    WardenError::sandbox_setup(
+                        SandboxStage::Prepare,
+                        format!("Landlock: failed to add resolv.conf plumbing rule: {e}"),
+                    )
+                })?;
+            grant(ControlState::Planned, reason.to_string());
+            Ok(ruleset)
+        }
+        Err(e) => {
+            grant(
+                ControlState::Skipped,
+                format!("cannot open for a Landlock rule: {e}"),
+            );
+            Ok(ruleset)
+        }
     }
 }
 
@@ -322,8 +378,8 @@ fn create_landlock_ruleset_inner(
     let unix_allows = policy.network.outbound.unix_allows();
     let unix_family_open = unix_allows.iter().any(|u| u == "*");
     let unix_paths: Vec<&String> = unix_allows.iter().filter(|u| u.as_str() != "*").collect();
-    let unix_expressible =
-        net_mode != NetMode::Namespaced && policy.network.outbound.deny_all_others;
+    let unix_expressible = !matches!(net_mode, NetMode::Namespaced | NetMode::Supervised)
+        && policy.network.outbound.deny_all_others;
     if !unix_paths.is_empty() && unix_expressible && !unix_family_open && abi < 9 {
         return Err(WardenError::sandbox_setup(
             SandboxStage::Policy,
@@ -784,41 +840,53 @@ fn create_landlock_ruleset_inner(
         // The grant reaches exactly that one object; when the file is
         // absent or the redirect failed, no rule is added and
         // resolution stays broken (fail-closed either way).
-        match PathFd::new("/etc/resolv.conf") {
-            Ok(fd) => {
-                ruleset = ruleset
-                    .add_rule(path_beneath(fd, read_access)?)
-                    .map_err(|e| {
-                        WardenError::sandbox_setup(
-                            SandboxStage::Prepare,
-                            format!("Landlock: failed to add resolv.conf plumbing rule: {e}"),
-                        )
-                    })?;
+        ruleset = add_resolv_conf(
+            ruleset,
+            read_access,
+            &mut grants,
+            "namespaced init injects this resolv.conf on a private tmpfs the \
+             policy's fs grants cannot cover; the grant reaches only the \
+             injected file — the port-53 DNS gate is its only upstream",
+        )?;
+        return Ok(LandlockBuild {
+            ruleset,
+            grants,
+            requested_rights,
+        });
+    }
+
+    if net_mode == NetMode::Supervised {
+        for rule in policy.network.outbound.egress_rules() {
+            if rule.allow {
                 grants.push(ProcessGrant {
                     subject: GrantSubject::Rule {
-                        kind: "resolv-conf",
-                        name: "/etc/resolv.conf".to_string(),
+                        kind: "destination",
+                        name: rule.describe(),
                     },
-                    origin: GrantOrigin::Runtime,
+                    origin: GrantOrigin::Policy,
                     state: ControlState::Planned,
                     reason: Some(
-                        "namespaced init injects this resolv.conf on a private tmpfs the \
-                         policy's fs grants cannot cover; the grant reaches only the \
-                         injected file — the port-53 DNS gate is its only upstream"
+                        "a supervisor judges every destination and connects for the process"
                             .to_string(),
                     ),
                 });
             }
-            Err(e) => {
-                grants.push(ProcessGrant {
-                    subject: GrantSubject::Rule {
-                        kind: "resolv-conf",
-                        name: "/etc/resolv.conf".to_string(),
-                    },
-                    origin: GrantOrigin::Runtime,
-                    state: ControlState::Skipped,
-                    reason: Some(format!("cannot open for a Landlock rule: {e}")),
-                });
+        }
+        if super::destinations::uses_names(policy) {
+            if let Some(deny) = worker::denial_of(policy, std::path::Path::new(RESOLV_CONF))? {
+                // C libraries then ask this machine, and are answered too.
+                grants.push(resolv_conf_grant(
+                    ControlState::Skipped,
+                    format!("denied by '{deny}'"),
+                ));
+            } else {
+                ruleset = add_resolv_conf(
+                    ruleset,
+                    read_access,
+                    &mut grants,
+                    "names the server of a lookup, which is then answered by the rules of this \
+                     process",
+                )?;
             }
         }
         return Ok(LandlockBuild {

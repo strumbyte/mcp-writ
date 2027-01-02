@@ -765,6 +765,21 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                                         "install or select a current mcp-secure-runner".to_string(),
                                     ));
                                 }
+                                let limits = policy.as_ref().is_some_and(|policy| {
+                                    crate::policy::isolation::launch::needs_supervisor(
+                                        policy,
+                                        &guest_target,
+                                    )
+                                });
+                                if let Some(reason) =
+                                    crate::guest_report::destinations_refusal(caps.as_ref(), limits)
+                                {
+                                    report.checks.push(failing_check(
+                                        "runner.destinations",
+                                        reason,
+                                        "install or select a current mcp-secure-runner".to_string(),
+                                    ));
+                                }
                                 match caps {
                                     Some(caps)
                                         if caps.guest_report_capable()
@@ -1083,7 +1098,11 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
             "launch.runner" => report.checks.iter().any(|k| {
                 matches!(
                     k.id,
-                    "image.inspect" | "runner.entrypoint" | "runner.host" | "runner.workers"
+                    "image.inspect"
+                        | "runner.entrypoint"
+                        | "runner.host"
+                        | "runner.workers"
+                        | "runner.destinations"
                 ) && k.status == PlanCheckStatus::Fail
             }),
             "launch.policy" => policy.is_none(),

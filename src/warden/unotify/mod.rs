@@ -91,11 +91,11 @@
 //! wins over the notification (the deny stays denied — it is enforced
 //! one layer lower, just unaudited here).
 
-mod filter;
+pub(in crate::warden) mod filter;
 mod grants;
-mod handoff;
+pub(in crate::warden) mod handoff;
 mod inspect;
-mod notif;
+pub(in crate::warden) mod notif;
 mod pathwatch;
 mod probe;
 mod report;

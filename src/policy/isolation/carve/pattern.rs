@@ -235,7 +235,7 @@ impl DenyPattern {
         false
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", test))]
     pub(crate) fn covers_path(&self, path: &std::path::Path) -> bool {
         self.covers(&crate::pathutil::to_match_string(path))
     }

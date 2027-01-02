@@ -364,6 +364,7 @@ impl LinuxSelection {
                 detail: p.detail.clone(),
             }),
             connect_proxy: None,
+            destinations: None,
             // The `namespaced` session member exists on the namespaced
             // route only — pre-allocated so the report's finalize step
             // can fill `stats`/`sandbox_applied` in place.
@@ -751,9 +752,13 @@ fn policy_has_tcp_surface(policy: &Policy) -> bool {
 /// never silently drops a declared fs grant or TCP allow on either
 /// path.
 fn landlock_abi_violations(policy: &Policy, abi: u8) -> Vec<String> {
+    abi_violations(policy, abi, policy_has_tcp_surface(policy))
+}
+
+/// `has_tcp_surface` is whether Landlock has TCP rules to keep.
+fn abi_violations(policy: &Policy, abi: u8, has_tcp_surface: bool) -> Vec<String> {
     let mut v = Vec::new();
     let has_fs_surface = policy_has_fs_surface(policy);
-    let has_tcp_surface = policy_has_tcp_surface(policy);
     if abi == 0 {
         if !policy.sandbox.allow_degraded {
             v.push(
@@ -794,10 +799,15 @@ fn landlock_abi_violations(policy: &Policy, abi: u8) -> Vec<String> {
 /// dispatch would silently drop on kernels whose ABI cannot apply
 /// them — the same ABI-zero fs/TCP and pre-v4 TCP checks
 /// [`native_policy_violations`] runs, for the legacy preflight in
-/// `runtime::launch` (the in-guest runner's contract).
+/// `runtime::launch` (the in-guest runner's contract). A process that is
+/// `supervised` has its TCP rules from elsewhere.
 #[cfg(target_os = "linux")]
-pub(crate) fn dropped_landlock_controls_without_selection(policy: &Policy) -> Vec<String> {
-    landlock_abi_violations(policy, crate::warden::landlock_impl::kernel_abi())
+pub(crate) fn dropped_landlock_controls_without_selection(
+    policy: &Policy,
+    supervised: bool,
+) -> Vec<String> {
+    let abi = crate::warden::landlock_impl::kernel_abi();
+    abi_violations(policy, abi, !supervised && policy_has_tcp_surface(policy))
 }
 
 /// Requirements the namespaced route cannot satisfy — every string
@@ -1645,7 +1655,7 @@ fn host_has_v6() -> bool {
 /// candidates the host cannot dial are skipped (an unreachable
 /// upstream would only arm a gate that answers SERVFAIL anyway —
 /// and `None` keeps name-bound rules honest at selection).
-fn resolv_conf_upstream() -> Option<SocketAddr> {
+pub(crate) fn resolv_conf_upstream() -> Option<SocketAddr> {
     let body = std::fs::read_to_string("/etc/resolv.conf").ok()?;
     for line in body.lines() {
         let line = line.trim();

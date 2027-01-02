@@ -66,11 +66,12 @@ pub(super) async fn spawn(
             &exec.exe, &exec.argv, options, reason, dry_run,
         );
     }
-    // Only a process with a proxy has a use for the context.
+    // Only a process with a proxy or a supervisor has a use for the context.
     #[cfg(target_os = "linux")]
     let (proxied, upstream) = (
         warden.linux_selected_mechanism()
-            == Some(crate::execution::LinuxNativeMechanism::Namespaced),
+            == Some(crate::execution::LinuxNativeMechanism::Namespaced)
+            || warden.destinations.is_some(),
         warden.linux_selection().and_then(|s| s.dns_upstream),
     );
     #[cfg(not(target_os = "linux"))]

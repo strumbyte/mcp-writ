@@ -95,10 +95,24 @@ pub(super) fn drop_reaching_caps() -> std::io::Result<()> {
 
 /// Why two processes started here on the native route could reach each other.
 pub(crate) fn native_refusal(policy: &Policy) -> Option<String> {
-    let can_drop = !is_root()
+    refusal(policy, super::landlock_impl::kernel_abi(), can_drop())
+}
+
+/// Why a process started here could reach into its supervisor.
+pub(crate) fn reaching_refusal() -> Option<String> {
+    (!can_drop()).then(|| {
+        "limiting the destinations of a process that runs as root needs CAP_SETPCAP, to take \
+         capabilities away that reach into other processes; start the container with it, or as \
+         another user"
+            .to_string()
+    })
+}
+
+/// Whether [`drop_reaching_caps`] would work.
+fn can_drop() -> bool {
+    !is_root()
         || !REACHING.into_iter().any(in_bounding_set)
-        || caps().is_ok_and(|c| c[0].effective & (1 << CAP_SETPCAP) != 0);
-    refusal(policy, super::landlock_impl::kernel_abi(), can_drop)
+        || caps().is_ok_and(|c| c[0].effective & (1 << CAP_SETPCAP) != 0)
 }
 
 fn refusal(policy: &Policy, abi: u8, can_drop: bool) -> Option<String> {

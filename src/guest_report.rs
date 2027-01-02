@@ -155,6 +155,10 @@ pub const GUEST_REPORT_AUTH_CAP: &str = "guest-report-auth-1";
 /// separate processes, and reports each of them.
 pub const WORKERS_CAP: &str = "workers-1";
 
+/// Capability token claiming that the runner limits the destinations of each
+/// process by name, address and port.
+pub const DESTINATIONS_CAP: &str = "destinations-1";
+
 /// Hard cap on a guest report file — reports are validated, not trusted.
 pub const MAX_GUEST_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -187,7 +191,7 @@ const MARKER_VALUE_LIMIT: usize = 1024;
 pub const RUNNER_CAPS_MARKER: &str = concat!(
     "MCP_WRIT_RUNNER_CAPS:{\"v\":\"",
     env!("CARGO_PKG_VERSION"),
-    "\",\"caps\":[\"guest-report-1\",\"guest-report-auth-1\",\"workers-1\"]}\0"
+    "\",\"caps\":[\"guest-report-1\",\"guest-report-auth-1\",\"workers-1\",\"destinations-1\"]}\0"
 );
 
 /// Capabilities a runner binary claims, scanned from the marker in
@@ -214,6 +218,11 @@ impl RunnerCaps {
     /// Whether the runner claims separate processes for the tools of a server.
     pub fn workers_capable(&self) -> bool {
         self.capabilities.iter().any(|c| c == WORKERS_CAP)
+    }
+
+    /// Whether the runner claims limits of destinations for each process.
+    pub fn destinations_capable(&self) -> bool {
+        self.capabilities.iter().any(|c| c == DESTINATIONS_CAP)
     }
 
     /// Canonical JSON value recorded on built images as informational
@@ -257,6 +266,18 @@ pub fn workers_refusal(caps: Option<&RunnerCaps>, workers: usize) -> Option<Stri
     ))
 }
 
+/// Why the runner with `caps` cannot start a policy that `needs` limits of
+/// destinations for a process.
+pub fn destinations_refusal(caps: Option<&RunnerCaps>, needs: bool) -> Option<String> {
+    if !needs || caps.is_some_and(RunnerCaps::destinations_capable) {
+        return None;
+    }
+    Some(format!(
+        "the policy limits network destinations, and the selected mcp-secure-runner does not \
+         support that ({DESTINATIONS_CAP}); use the runner of this release"
+    ))
+}
+
 /// The capability declaration of the runner this build produces — the
 /// same values [`RUNNER_CAPS_MARKER`] embeds in the binary. `sha256` is the
 /// lowercase hex digest of the executing runner bytes.
@@ -267,6 +288,7 @@ pub fn this_runner_identity(sha256: &str) -> GuestRunnerIdentity {
             GUEST_REPORT_CAP.to_string(),
             GUEST_REPORT_AUTH_CAP.to_string(),
             WORKERS_CAP.to_string(),
+            DESTINATIONS_CAP.to_string(),
         ],
         sha256: sha256.to_string(),
     }
@@ -1269,6 +1291,13 @@ mod tests {
         assert_eq!(workers_refusal(None, 1), None);
         for caps in [Some(&old), None] {
             assert!(workers_refusal(caps, 2).unwrap().contains("2 processes"));
+        }
+
+        assert_eq!(destinations_refusal(Some(&caps), true), None);
+        for caps in [Some(&old), None] {
+            assert_eq!(destinations_refusal(caps, false), None);
+            let refusal = destinations_refusal(caps, true).unwrap();
+            assert!(refusal.contains(DESTINATIONS_CAP), "{refusal}");
         }
     }
 

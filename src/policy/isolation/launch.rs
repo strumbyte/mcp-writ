@@ -48,7 +48,7 @@ pub(crate) fn processes(
         )));
     }
     if target.substrate != ExecutionSubstrate::Native {
-        refuse_tool_network(policy)?;
+        refuse_tool_network(policy, &target.workload_os)?;
     }
     workers.sort_by_key(|worker| !worker.control);
     let bindings: Vec<_> = (0..workers.len())
@@ -84,17 +84,24 @@ fn split_refusal(target: &ExecutionTarget) -> Option<&'static str> {
     }
 }
 
-/// The runner in a container does not apply these rules yet.
-fn refuse_tool_network(policy: &Policy) -> Result<(), PolicyError> {
+/// What the runner in a container or virtual machine cannot limit to a tool.
+fn refuse_tool_network(policy: &Policy, guest: &TargetOs) -> Result<(), PolicyError> {
     for tool in policy.tools.iter().filter(|t| t.allowed) {
         let Some(network) = &tool.network else {
             continue;
         };
-        if !network.process_allows().is_empty() || network.inbound == Some(true) {
+        if network.inbound == Some(true) {
             return Err(refusal(format!(
-                "tool '{}' allows network access, which this build cannot limit to a tool inside a \
-                 container or virtual machine yet; a destination the whole server may use can be \
-                 allowed in 'runtime'",
+                "tool '{}' cannot be allowed to accept connections inside a container or virtual \
+                 machine; remove 'inbound allow=#true'",
+                tool.name
+            )));
+        }
+        if *guest != TargetOs::Linux && !network.process_allows().is_empty() {
+            return Err(refusal(format!(
+                "tool '{}' allows network access, which this build can limit to a tool inside a \
+                 container or virtual machine only if that runs Linux; a destination the whole \
+                 server may use can be allowed in 'runtime'",
                 tool.name
             )));
         }
@@ -124,7 +131,7 @@ pub fn check_launch(policy: &Policy, target: &ExecutionTarget) -> Result<(), Pol
 /// target.
 pub fn check_guest_launch(policy: &Policy) -> Result<(), PolicyError> {
     if policy.uses_isolation() {
-        refuse_tool_network(policy)?;
+        refuse_tool_network(policy, &ExecutionTarget::native().workload_os)?;
     }
     check_launch(policy, &ExecutionTarget::native())
 }
@@ -141,6 +148,18 @@ pub fn workers(policy: &Policy, target: &ExecutionTarget) -> Result<Vec<WorkerTo
             })
         })
         .collect())
+}
+
+/// Whether a launch of `policy` on `target`, a container or virtual machine,
+/// needs a runner that limits destinations there, and a container that lets it.
+pub fn needs_supervisor(policy: &Policy, target: &ExecutionTarget) -> bool {
+    policy.uses_isolation()
+        && target.substrate != ExecutionSubstrate::Native
+        && target.workload_os == TargetOs::Linux
+        && processes(policy, target).is_ok_and(|all| {
+            all.iter()
+                .any(|process| super::network::needs_supervisor(&process.policy))
+        })
 }
 
 /// For components that read the rules of older versions only.

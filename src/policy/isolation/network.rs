@@ -114,6 +114,26 @@ pub(crate) fn needs_proxy(worker: &Policy) -> bool {
         .any(|r| r.allow && !matches!(r.dest, EgressDest::Unix(_)) && !is_local_port(r))
 }
 
+/// Whether the process of `worker` needs a supervisor for its destinations in
+/// a Linux container or virtual machine. Without one, a process there can be
+/// kept to ports of TCP, to some Unix sockets, or to nothing.
+pub(crate) fn needs_supervisor(worker: &Policy) -> bool {
+    let outbound = &worker.network.outbound;
+    let rules = outbound.egress_rules();
+    let only_a_port = |rule: &EgressRule| match &rule.dest {
+        EgressDest::Host(host) => {
+            host == "*" && rule.port.is_some() && rule.proto == EgressProto::Tcp
+        }
+        EgressDest::Unix(_) => true,
+        EgressDest::Cidr(_) => false,
+    };
+    let opens = |rule: &EgressRule| rule.allow && !matches!(rule.dest, EgressDest::Unix(_));
+    !outbound.deny_all_others
+        || rules.iter().any(|r| r.allow && !only_a_port(r))
+        // A `deny` takes something away only from an `allow`.
+        || (rules.iter().any(opens) && rules.iter().any(|r| !r.allow))
+}
+
 /// `sandbox-exec` opens a port on all loopback addresses or on none, and the
 /// proxy is not asked about it, so a `deny` for one of them, or for the name,
 /// would be lost.

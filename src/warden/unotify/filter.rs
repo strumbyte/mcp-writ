@@ -2,27 +2,27 @@
 //! arch otherwise → `ALLOW`, foreign arch / x32 nr → `KILL_PROCESS`.
 
 /// The syscall number watched for `connect` on this architecture.
-pub(super) const CONNECT_NR: u32 = libc::SYS_connect as u32;
+pub(in crate::warden) const CONNECT_NR: u32 = libc::SYS_connect as u32;
 
 /// `seccomp_data.arch` value for the build's own architecture — a
 /// foreign-arch task's syscall table is a different table, so its
 /// `connect` number is not this filter's number.
 #[cfg(target_arch = "x86_64")]
-pub(super) const AUDIT_ARCH_NATIVE: u32 = 0xC000_003E; // AUDIT_ARCH_X86_64
+pub(in crate::warden) const AUDIT_ARCH_NATIVE: u32 = 0xC000_003E; // AUDIT_ARCH_X86_64
 #[cfg(target_arch = "aarch64")]
-pub(super) const AUDIT_ARCH_NATIVE: u32 = 0xC000_00B7; // AUDIT_ARCH_AARCH64
+pub(in crate::warden) const AUDIT_ARCH_NATIVE: u32 = 0xC000_00B7; // AUDIT_ARCH_AARCH64
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(super) const AUDIT_ARCH_NATIVE: u32 = 0; // never matches — see check_support
+pub(in crate::warden) const AUDIT_ARCH_NATIVE: u32 = 0; // never matches — see check_support
 
 // BPF instruction fields the kernel's `sock_filter` carries.
-pub(super) const BPF_LD: u16 = 0x00;
-pub(super) const BPF_W: u16 = 0x00;
-pub(super) const BPF_ABS: u16 = 0x20;
-pub(super) const BPF_JMP: u16 = 0x05;
-pub(super) const BPF_JEQ: u16 = 0x10;
-pub(super) const BPF_JGE: u16 = 0x30;
-pub(super) const BPF_K: u16 = 0x00;
-pub(super) const BPF_RET: u16 = 0x06;
+pub(in crate::warden) const BPF_LD: u16 = 0x00;
+pub(in crate::warden) const BPF_W: u16 = 0x00;
+pub(in crate::warden) const BPF_ABS: u16 = 0x20;
+pub(in crate::warden) const BPF_JMP: u16 = 0x05;
+pub(in crate::warden) const BPF_JEQ: u16 = 0x10;
+pub(in crate::warden) const BPF_JGE: u16 = 0x30;
+pub(in crate::warden) const BPF_K: u16 = 0x00;
+pub(in crate::warden) const BPF_RET: u16 = 0x06;
 
 /// `__X32_SYSCALL_BIT` — syscall numbers at or above this value belong
 /// to the x32 ABI's own table, not the native table this filter was
@@ -31,9 +31,9 @@ pub(super) const BPF_RET: u16 = 0x06;
 /// would fail the `watched_nr` compare and land on `ALLOW`
 /// unsupervised. No native nr reaches the bound on any arch we build
 /// for, so the check is unconditional.
-pub(super) const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+pub(in crate::warden) const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
-fn stmt(code: u16, k: u32) -> libc::sock_filter {
+pub(in crate::warden) fn stmt(code: u16, k: u32) -> libc::sock_filter {
     libc::sock_filter {
         code,
         jt: 0,
@@ -42,7 +42,7 @@ fn stmt(code: u16, k: u32) -> libc::sock_filter {
     }
 }
 
-fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+pub(in crate::warden) fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
     libc::sock_filter { code, jt, jf, k }
 }
 

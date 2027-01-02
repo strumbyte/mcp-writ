@@ -777,7 +777,10 @@ impl BuildContext {
             load_and_bind_policy(policy_path, server, target).map_err(|e| failed(e.to_string()))?;
         let workers = crate::policy::isolation::launch::workers(&bound, target)
             .map_err(|e| failed(e.to_string()))?;
-        if let Some(reason) = crate::guest_report::workers_refusal(runner_caps, workers.len()) {
+        let limits = crate::policy::isolation::launch::needs_supervisor(&bound, target);
+        let refusal = crate::guest_report::workers_refusal(runner_caps, workers.len())
+            .or_else(|| crate::guest_report::destinations_refusal(runner_caps, limits));
+        if let Some(reason) = refusal {
             return Err(failed(reason));
         }
         let base_dir = policy_path.parent().unwrap_or_else(|| Path::new("."));

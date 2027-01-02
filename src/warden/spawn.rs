@@ -784,6 +784,8 @@ impl Warden {
                                     stdin: Some(Box::new(async_stdin)),
                                     stdout: Some(Box::new(async_stdout)),
                                     unotify_listener: None,
+                                    #[cfg(target_os = "linux")]
+                                    destinations: None,
                                     inner: RunningChildInner::Windows(std::sync::Arc::new(
                                         win_child,
                                     )),
@@ -1159,6 +1161,8 @@ impl Warden {
                                 stdout: Some(stdout),
                                 stdout_cutoff,
                                 unotify_listener: None,
+                                #[cfg(target_os = "linux")]
+                                destinations: None,
                                 #[cfg(unix)]
                                 pgid: spawned_pid,
                                 #[cfg(unix)]
@@ -1263,14 +1267,22 @@ impl Warden {
             }
 
             let mut controls = plan::shared_controls(&self.policy, opts, dry_run, false, false);
-            controls.extend(plan::os_controls(&self.policy, self.windows_mechanism));
             let mut limitations = plan::base_limitations(&self.policy);
             plan::os_limitations(&self.policy, &mut limitations, self.windows_mechanism);
+            let egress_layers = if self.destinations.is_some() {
+                controls.extend(plan::os_controls_supervised(&self.policy));
+                plan::os_limitations_supervised(&mut limitations);
+                plan::egress_layers_supervised_plan(&self.policy)
+            } else {
+                controls.extend(plan::os_controls(&self.policy, self.windows_mechanism));
+                plan::egress_layers_plan(&self.policy, self.windows_mechanism)
+            };
 
             let mut sandbox_bits = match linux_spawn::prepare_linux_child_sandbox_for_launch(
                 &self.policy,
                 self.guest_entrypoint,
                 opts.discovery_grants.as_ref(),
+                self.destinations.is_some(),
             ) {
                 Ok(bits) => bits,
                 Err(source) => {
@@ -1282,10 +1294,7 @@ impl Warden {
                             grants: Vec::new(),
                             tools: plan::tools_table(&self.policy),
                             limitations,
-                            egress_layers: Some(plan::egress_layers_plan(
-                                &self.policy,
-                                self.windows_mechanism,
-                            )),
+                            egress_layers: Some(egress_layers),
                         },
                         observations: Vec::new(),
                     };
@@ -1297,33 +1306,42 @@ impl Warden {
             // seccomp program, and the listener fd is collected after
             // the spawn below. Arming failure fails the launch rather
             // than silently running unsupervised.
-            let unotify_parent = match unotify_nrs {
-                Some(nrs) if !nrs.is_empty() => {
-                    match unotify::enable_unotify(&mut sandbox_bits, nrs) {
-                        Ok(parent) => Some(parent),
-                        Err(source) => {
-                            plan::fail_os_controls(&mut controls, "unotify arm failed", &source);
-                            let report = WardenReport {
-                                plan: EnforcementPlan {
-                                    mechanism: self.mechanism_record(),
-                                    controls,
-                                    grants: std::mem::take(&mut sandbox_bits.grants),
-                                    tools: plan::tools_table(&self.policy),
-                                    limitations,
-                                    egress_layers: Some(plan::egress_layers_plan(
-                                        &self.policy,
-                                        self.windows_mechanism,
-                                    )),
-                                },
-                                observations: Vec::new(),
-                            };
-                            return SpawnAttempt::err(report, source);
-                        }
-                    }
+            let mut unotify_parent = None;
+            let mut supervised = None;
+            let armed = match (&self.destinations, ns_ctx, unotify_nrs) {
+                (Some(route), Some(ctx), None) => {
+                    let start = destinations::starter(&self.policy, route, ctx);
+                    unotify::handoff::enable_pulled(&mut sandbox_bits, route.filter(), start)
+                        .map(|pull| supervised = Some(pull))
+                        .map_err(WardenError::ProcessSpawn)
                 }
-                _ => None,
+                (Some(_), _, _) => Err(WardenError::sandbox_setup(
+                    crate::error::SandboxStage::Prepare,
+                    "limiting destinations requires the launch context, and no other supervisor",
+                )),
+                (None, _, Some(nrs)) if !nrs.is_empty() => {
+                    unotify::enable_unotify(&mut sandbox_bits, nrs)
+                        .map(|parent| unotify_parent = Some(parent))
+                }
+                (None, _, _) => Ok(()),
             };
-            sandbox_bits.apart = self.apart;
+            if let Err(source) = armed {
+                plan::fail_os_controls(&mut controls, "unotify arm failed", &source);
+                let report = WardenReport {
+                    plan: EnforcementPlan {
+                        mechanism: self.mechanism_record(),
+                        controls,
+                        grants: std::mem::take(&mut sandbox_bits.grants),
+                        tools: plan::tools_table(&self.policy),
+                        limitations,
+                        egress_layers: Some(egress_layers),
+                    },
+                    observations: Vec::new(),
+                };
+                return SpawnAttempt::err(report, source);
+            }
+            // What reaches into the supervisor reaches every destination.
+            sandbox_bits.apart = self.apart || supervised.is_some();
             let grants = std::mem::take(&mut sandbox_bits.grants);
             let mut cmd = match program {
                 Some(p) => {
@@ -1409,10 +1427,7 @@ impl Warden {
                             grants,
                             tools: plan::tools_table(&self.policy),
                             limitations,
-                            egress_layers: Some(plan::egress_layers_plan(
-                                &self.policy,
-                                self.windows_mechanism,
-                            )),
+                            egress_layers: Some(egress_layers),
                         },
                         observations: Vec::new(),
                     };
@@ -1427,6 +1442,14 @@ impl Warden {
                 ))
             } else {
                 child::spawn_and_register(|| cmd.spawn(), |c| c.id().unwrap_or(0), launch_tag)
+            };
+            // A supervisor that could not start has stopped the child before
+            // its program ran, and knows better than the child why.
+            let (spawned, supervisor) = match (spawned, supervised.map(|pull| pull.finish())) {
+                (Err(_), Some(Err(e))) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+                    (Err(e), None)
+                }
+                both => both,
             };
             // The pre-exec child's own apply record — readable now that
             // spawn returned, unforgeable by the exec'd workload.
@@ -1451,10 +1474,7 @@ impl Warden {
                     grants,
                     tools: plan::tools_table(&self.policy),
                     limitations,
-                    egress_layers: Some(plan::egress_layers_plan(
-                        &self.policy,
-                        self.windows_mechanism,
-                    )),
+                    egress_layers: Some(egress_layers),
                 },
                 observations,
             };
@@ -1483,38 +1503,39 @@ impl Warden {
                             // child's pre_exec handed over. A spawn
                             // that armed the stage but cannot receive
                             // the fd is failed, not left supervised-None.
-                            let unotify_listener = match &unotify_parent {
-                                Some(parent) => match parent.recv_listener() {
-                                    Ok(listener) => Some(listener),
-                                    Err(e) => {
-                                        let pid = child.id().unwrap_or(0) as libc::pid_t;
-                                        // Safety: the child owns its
-                                        // process group (set at spawn);
-                                        // -ESRCH on an exited group is
-                                        // fine. A 0 pid must not reach
-                                        // the calls — `kill(0)` would
-                                        // signal *this* process's own
-                                        // group.
-                                        if pid > 0 {
-                                            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                                            unsafe {
-                                                libc::kill(-pid, libc::SIGKILL);
-                                                libc::kill(pid, libc::SIGKILL);
-                                            }
+                            let received = match (unotify_parent, supervisor) {
+                                (Some(parent), _) => parent
+                                    .recv_listener()
+                                    .map(|listener| (Some(listener), None))
+                                    .map_err(WardenError::ProcessSpawn),
+                                (None, Some(started)) => started
+                                    .map(|runtime| (None, Some(runtime)))
+                                    .map_err(WardenError::ProcessSpawn),
+                                (None, None) => Ok((None, None)),
+                            };
+                            let (unotify_listener, destinations) = match received {
+                                Ok(received) => received,
+                                Err(e) => {
+                                    let pid = child.id().unwrap_or(0) as libc::pid_t;
+                                    // Safety: the child owns its process
+                                    // group (set at spawn); -ESRCH on an
+                                    // exited group is fine. A 0 pid must not
+                                    // reach the calls — `kill(0)` would signal
+                                    // *this* process's own group.
+                                    if pid > 0 {
+                                        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                                        unsafe {
+                                            libc::kill(-pid, libc::SIGKILL);
+                                            libc::kill(pid, libc::SIGKILL);
                                         }
-                                        let _ = child.kill().await;
-                                        // The launch never left the
-                                        // spawn boundary — a stale
-                                        // registration would shield a
-                                        // recycled pid.
-                                        child::unregister_launch_root(pid as u32);
-                                        return SpawnAttempt::err(
-                                            report,
-                                            WardenError::ProcessSpawn(e),
-                                        );
                                     }
-                                },
-                                None => None,
+                                    let _ = child.kill().await;
+                                    // The launch never left the spawn
+                                    // boundary — a stale registration would
+                                    // shield a recycled pid.
+                                    child::unregister_launch_root(pid as u32);
+                                    return SpawnAttempt::err(report, e);
+                                }
                             };
                             // The join already ran in the child's
                             // `pre_exec` — membership is the proof; a
@@ -1596,6 +1617,8 @@ impl Warden {
                                     #[cfg(unix)]
                                     post_exit_sweep_second: None,
                                     unotify_listener,
+                                    #[cfg(target_os = "linux")]
+                                    destinations,
                                     lifetime_cgroup,
                                     guest_pid_namespace,
                                     namespaced: None,
@@ -1799,6 +1822,8 @@ impl Warden {
                                     stdin: Some(Box::new(async_stdin)),
                                     stdout: Some(Box::new(async_stdout)),
                                     unotify_listener: None,
+                                    #[cfg(target_os = "linux")]
+                                    destinations: None,
                                     inner: RunningChildInner::Windows(std::sync::Arc::new(
                                         win_child,
                                     )),
@@ -1980,6 +2005,8 @@ impl Warden {
                                     #[cfg(unix)]
                                     post_exit_sweep_second: None,
                                     unotify_listener: None,
+                                    #[cfg(target_os = "linux")]
+                                    destinations: None,
                                     lifetime_cgroup,
                                     guest_pid_namespace,
                                     namespaced: None,
@@ -2013,6 +2040,8 @@ impl Warden {
                                     #[cfg(unix)]
                                     post_exit_sweep_second: None,
                                     unotify_listener: None,
+                                    #[cfg(target_os = "linux")]
+                                    destinations: None,
                                     inner: RunningChildInner::Tokio(Box::new(child)),
                                     #[cfg(target_os = "macos")]
                                     _tmpdir: None,

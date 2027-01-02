@@ -845,6 +845,7 @@ async fn run_inner(
         // Windows Sandbox launches are tracked by the .wsb session, not
         // an engine unit — no `--name` equivalent applies.
         unit_name: None,
+        allow_ptrace: false,
     };
     let backend = WindowsSandboxBackend;
     let checked = backend.check(&spec).await.map_err(|e| e.to_string())?;
