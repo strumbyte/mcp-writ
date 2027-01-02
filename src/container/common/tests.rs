@@ -418,6 +418,16 @@ server "s" {
         assert!(err.contains("workers-1"), "{err}");
     }
     copy(Some("workers-1")).unwrap();
+
+    let text = fs::read_to_string(&policy).unwrap();
+    let text = text.replace(
+        "tool \"b\" { ",
+        "tool \"b\" { network { allow host=\"example.com\" port=443 }; ",
+    );
+    fs::write(&policy, text).unwrap();
+    approve_policy_for_target(&policy, &target);
+    let err = copy(Some("workers-1")).unwrap_err().to_string();
+    assert!(err.contains("destinations-1"), "{err}");
 }
 
 #[test]

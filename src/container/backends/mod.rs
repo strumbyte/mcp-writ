@@ -173,6 +173,9 @@ pub struct LaunchSpec {
     /// closes the gap: teardown can `rm`/`inspect` the unit by name even
     /// when the id was never published.
     pub unit_name: Option<String>,
+    /// Lets the runner take descriptors from the processes it starts, which
+    /// limiting their destinations needs. It keeps the capability to itself.
+    pub allow_ptrace: bool,
 }
 
 /// What a backend confirmed it can apply for one specific launch — the
@@ -1529,6 +1532,7 @@ mod tests {
             env: Vec::new(),
             unit_id_file: None,
             unit_name: None,
+            allow_ptrace: false,
         }
     }
 

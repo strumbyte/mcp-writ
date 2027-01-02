@@ -37,9 +37,10 @@ mod windows;
 
 #[cfg(target_os = "linux")]
 pub(super) use linux::{
-    egress_layers_namespaced_plan, os_controls, os_controls_namespaced, os_egress_layer_status,
-    os_limitations, os_limitations_namespaced, os_plan_grants, os_plan_grants_namespaced,
-    os_spawn_observations, os_spawn_observations_namespaced,
+    egress_layers_namespaced_plan, egress_layers_supervised_plan, os_controls,
+    os_controls_namespaced, os_controls_supervised, os_egress_layer_status, os_limitations,
+    os_limitations_namespaced, os_limitations_supervised, os_plan_grants,
+    os_plan_grants_namespaced, os_spawn_observations, os_spawn_observations_namespaced,
 };
 #[cfg(target_os = "macos")]
 pub(super) use macos::{
@@ -541,6 +542,43 @@ pub(super) fn build_plan(
             Some(reason) => egress_layers_skipped_plan(policy, reason),
             None => egress_layers_plan(policy, mechanism),
         }),
+        mechanism: None,
+    }
+}
+
+/// [`build_plan`] for a process whose destinations a supervisor limits.
+#[cfg(target_os = "linux")]
+pub(super) fn build_plan_supervised(
+    policy: &Policy,
+    opts: &SpawnOptions,
+    dry_run: bool,
+) -> EnforcementPlan {
+    let mut controls = shared_controls(policy, opts, dry_run, false, false);
+    let mut os = os_controls_supervised(policy);
+    let discovery = opts.discovery_grants.as_ref();
+    let grants = match super::linux_spawn::prepare_linux_child_sandbox_for_launch(
+        policy, false, discovery, true,
+    ) {
+        Ok(bits) => bits.grants,
+        Err(e) => {
+            fail_os_controls(&mut os, "rule build failed", &e);
+            Vec::new()
+        }
+    };
+    controls.extend(os);
+    let mut limitations = base_limitations(policy);
+    os_limitations(
+        policy,
+        &mut limitations,
+        WindowsNativeMechanism::AppContainer,
+    );
+    os_limitations_supervised(&mut limitations);
+    EnforcementPlan {
+        controls,
+        grants,
+        tools: tools_table(policy),
+        limitations,
+        egress_layers: Some(egress_layers_supervised_plan(policy)),
         mechanism: None,
     }
 }

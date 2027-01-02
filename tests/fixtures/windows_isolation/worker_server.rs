@@ -34,7 +34,8 @@
 //!                a part of it, a program that `env` finds as a part of it, or
 //!                a script (macOS)
 //!   proxy        the address and port of that proxy (macOS)
-//!   datagram     send a byte over UDP to this address and port (macOS)
+//!   datagram     send a byte over UDP to this address and port (macOS), and
+//!                wait for an answer (Linux)
 //!   pid          the ID of this process
 //!   exit         end at once
 
@@ -125,10 +126,20 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
         },
         #[cfg(target_os = "macos")]
         "datagram" => datagram(value),
+        #[cfg(target_os = "linux")]
+        "datagram" => said(datagram(value)),
         "pid" => std::process::id().to_string(),
         "exit" => std::process::exit(3),
         _ => "ok".into(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn datagram(address: &str) -> std::io::Result<usize> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    socket.set_read_timeout(Some(LIMIT))?;
+    socket.send_to(b"x", address)?;
+    socket.recv(&mut [0])
 }
 
 const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);

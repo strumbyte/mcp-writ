@@ -1113,7 +1113,9 @@ embedded runner's marker in the image's `MCP_WRIT_RUNNER_CAPS` env as
 informational metadata; that env does not satisfy the requirement.
 
 A version 4 policy whose tools need several processes requires a runner with
-the `workers-1` capability, with or without `--report`. `run-image`,
+the `workers-1` capability, with or without `--report`, and one that limits
+the destinations of a tool requires `destinations-1`. For the latter,
+`run-image` adds `--cap-add SYS_PTRACE` with Docker and Podman. `run-image`,
 `wrap-image` and `containerize` refuse any other before they start or build
 anything. With `--report`, the workers in the guest's report and their events
 in its audit log must match the policy, each other, and the end of each
@@ -1300,7 +1302,9 @@ host-authenticated runner is `fail`; image-contained bytes never satisfy it),
 and host-scanned runner capability (`runner.caps` — without both
 `guest-report-1` and `guest-report-auth-1`, `--report` is unusable and the
 check is `warn`). A policy that needs several processes adds `runner.workers`
-as a `fail` when the runner lacks `workers-1`. The image's `MCP_WRIT_RUNNER_CAPS` env is diagnostic
+as a `fail` when the runner lacks `workers-1`, and one that limits the
+destinations of a tool adds `runner.destinations` when it lacks
+`destinations-1`. The image's `MCP_WRIT_RUNNER_CAPS` env is diagnostic
 metadata only and is not consumed as runner authority. The audit-log check is
 `warn`, not `fail`: `logging.fail_closed` (the policy default) makes `run`
 require `--audit-log <path>`. For `run-image`, `--report` automatically
@@ -2275,7 +2279,7 @@ The document carries `schema_version` (`1`), a `positioning` block (the
 Linux-first design and the `--isolation` recommendation), the
 `common_controls` every mechanism shares, one row per mechanism
 (`linux-native`, `linux-unotify`, `linux-namespaced`, `linux-ebpf`,
-`macos-sbpl`, `macos-connect-proxy`, `windows-appcontainer`,
+`linux-destinations`, `macos-sbpl`, `macos-connect-proxy`, `windows-appcontainer`,
 `windows-psec`, `generic-none`), and one row per `--isolation` boundary.
 Each mechanism row records `status`
 (`adopted` / `adopted-conditional` / `opt-in` / `poc` / `none`), the

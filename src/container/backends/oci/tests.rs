@@ -143,6 +143,7 @@ fn spec(image: &str) -> LaunchSpec {
         env: Vec::new(),
         unit_id_file: None,
         unit_name: None,
+        allow_ptrace: false,
     }
 }
 
@@ -176,6 +177,18 @@ fn production_run_args(
     }
     let options = spec_run_options(&spec);
     container_run_args(&options, image)
+}
+
+#[test]
+fn a_supervisor_gets_one_capability() {
+    let mut spec = spec("image");
+    let caps = |spec: &LaunchSpec| {
+        let args = container_run_args(&spec_run_options(spec), "image");
+        args.iter().filter(|arg| arg.contains("SYS_PTRACE")).count()
+    };
+    assert_eq!(caps(&spec), 0);
+    spec.allow_ptrace = true;
+    assert_eq!(caps(&spec), 1);
 }
 
 fn hardening_prefix() -> Vec<&'static str> {

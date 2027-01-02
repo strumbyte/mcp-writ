@@ -550,7 +550,7 @@ To rewrite an existing policy, follow [Moving a policy to version 4](policy-v4-m
 Version 4 declares which tools may share a process (a *worker*). **This build starts a version 4 policy only when all of the following hold;** otherwise `run` and the container commands stop with an explanation, and `check` and `plan` still show the layout:
 
 - one worker is enough (every tool has the same permissions, or `workers "shared"` accepts the sum), or the workers can be kept apart (below); and
-- the mechanism can enforce each tool's `network` rules (see the table below). In a container, a tool with a `network` `allow` or `inbound` is refused. What the whole server may reach goes into `runtime`.
+- the mechanism can enforce each tool's `network` rules (see the table below).
 
 `dns-gate` and the proof-of-concept launchers accept versions 1–3 only. `generate-policy --self-test` accepts a version 4 draft: its Auditor probes use the draft as it is, and its Warden probe runs the server as one process, without separating the tools. On Linux, `defaults.syscalls` must include `execve`, as before. The example below needs two workers. On Linux it starts once `defaults` has the syscalls of your server.
 
@@ -603,7 +603,7 @@ With several workers, the client still sees one server. The control worker start
 - **On macOS, the separation has been confirmed on one Mac (macOS 27.3.1, arm64).** No other version has been tried. A worker cannot read the arguments and environment of other processes, nor copy a whole folder at once with `clonefile`; single files can be cloned.
 - **macOS does not keep programs in places allowed with `read` or `write` from being started.** It warns at launch. Without the permission for child processes, none can start as a new process.
 - **With PSEC, the separation has been confirmed on one Windows 11 machine (build 26300).** No other build has been tried.
-- **In a container, `mcp-secure-runner` keeps the workers apart,** on the same conditions as Linux native: Landlock ABI 6 (Linux 6.12) in the kernel of the container. All processes of the server share the PID namespace of the container, and what a worker leaves running ends with the session at the latest. `run-image`, `wrap-image` and `containerize` refuse a runner that cannot do this (it lacks the `workers-1` capability). This has been tested with Docker on Linux, not with Windows containers, Kata, WSL containers, Apple `container` or Windows Sandbox.
+- **In a container, `mcp-secure-runner` keeps the workers apart,** on the same conditions as Linux native: Landlock ABI 6 (Linux 6.12) in the kernel of the container. All processes of the server share the PID namespace of the container, and what a worker leaves running ends with the session at the latest. `run-image`, `wrap-image` and `containerize` refuse a runner that cannot do this (it lacks the `workers-1` capability, or `destinations-1` where a tool may reach only some destinations). This has been tested with Docker on Linux, not with Windows containers, Kata, WSL containers, Apple `container` or Windows Sandbox.
 
 **Only the worker of a tool with a `network` `allow` can connect.** Here `fetch` reaches port 443 of `api.example.com`, and `read_file` reaches nothing:
 
@@ -621,6 +621,7 @@ How narrow the limit can be depends on the mechanism:
 |---|---|---|
 | Linux namespaced | host names, IP addresses, CIDR ranges and ports, TCP and UDP | refused |
 | Linux native | TCP ports only (`allow host="*" port=443`), with no `deny` beside them | refused |
+| Linux container, `run-image` | host names, IP addresses, CIDR ranges and ports, TCP and UDP (see below) | refused |
 | macOS | host names, IP addresses, CIDR ranges and ports, TCP only (see below) | only with every destination allowed and no `deny` |
 | Windows AppContainer | none: every destination or nothing | only with every destination allowed and no `deny` |
 | Windows PSEC | IPv4 addresses, on every TCP port | refused |
@@ -628,6 +629,14 @@ How narrow the limit can be depends on the mechanism:
 - If one worker cannot have its rules, none is started, and the message names the worker and what to write instead. `plan` gives the same reason, and `mechanisms` in its `worker_plan` gives one for each of the four mechanisms.
 - Where destinations cannot be limited, write `allow host="*"` on the one tool that needs the network. AppContainer also needs `inbound allow=#true` on that tool. The destination is then not limited, but the other workers still cannot connect.
 - Linux and PSEC refuse `inbound allow=#true`. Use `when environment="…"` to write it for other systems only.
+- In a Linux container, `mcp-secure-runner` makes the calls. The kernel reports each `connect` and each UDP message of a worker with limited destinations to the runner, which judges the destination and makes the call itself. Programs need nothing for this. Where TCP ports of `host="*"` are the only limit, Landlock keeps them without the runner.
+  - The container needs `--cap-add SYS_PTRACE`. `run-image` adds it with Docker and Podman when the policy needs it, and no worker keeps it. Add it yourself if you start the image in another way. Without it, the runner refuses to start the server and says so.
+  - What a worker sends to port 53 goes to a name server of its own in the runner, whichever server it asked. That one passes on only names with an `allow`. A name then opens the addresses in the answer, for this worker and until the answer expires. Other names on the same address become reachable too.
+  - Encrypted lookups (DoT, DoH) are ordinary connections to the server that answers them: they work only if that server is allowed.
+  - Refused at launch: a rule for a Unix socket, a rule for port 53 beside a rule with a host name, and io_uring system calls.
+  - A UDP socket that is not connected receives from everyone who knows its port. Only what the worker sends is limited.
+  - If neither the image nor the container runs as root, a program that hides its memory from others (`PR_SET_DUMPABLE`) cannot connect.
+  - Tested with Docker on Linux (x86-64), as root and as another user, with Python on Debian and Alpine. Not tested: Podman, Kata, WSL containers, Apple `container`. In Windows containers, a tool with a `network` `allow` is refused.
 - On macOS, mcp-writ runs a proxy of its own for each worker with limited destinations, unless it may reach nothing or only ports of this machine. The proxy judges the destination and connects in the worker's place, and `sandbox-exec` stops the worker from connecting by itself. This has limits:
   - Programs need not know about the proxy. Those that follow the proxy settings in the environment (`HTTPS_PROXY` and the like) use it by themselves. For all others, mcp-writ loads a small library into the program that takes its connections to the proxy.
   - Some programs load no library: those that come with macOS, those signed with the hardened runtime that do not allow it, and those built for arm64e. They can connect only if they follow the proxy settings, as `/usr/bin/curl` does; otherwise their connections fail. mcp-writ warns at launch if the server itself is such a program. Use one of Homebrew instead, for example. For `/usr/bin/python3`, mcp-writ starts the Python of the Command Line Tools that is behind it, if that one can load the library.

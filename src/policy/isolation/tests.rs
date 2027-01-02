@@ -383,25 +383,57 @@ fn load_case(label: &str, text: &str, to: &ExecutionTarget) -> Result<Policy, St
 }
 
 #[test]
-fn a_container_does_not_limit_the_network_of_a_tool() {
-    let text =
-        "policy version=4\nserver \"s\" { tool \"a\" { network { allow host=\"a.test\" } } }\n";
-    let to = target(TargetOs::Linux);
-    let policy = load_case("container_network", text, &to).unwrap();
-    launch::check_launch(&policy, &to).unwrap();
-    let container = ExecutionTarget {
+fn a_container_limits_the_network_of_a_tool_on_linux() {
+    let guest = |os| ExecutionTarget {
         substrate: crate::execution::ExecutionSubstrate::Container,
-        ..to
+        ..target(os)
     };
+    let allow = two("", r#"network { allow host="a.test" }"#, "");
+    let allow = allow.replace("server \"s\" {", "server \"s\" {\nworkers \"shared\"");
+    let linux = load_case("container_linux", &allow, &guest(TargetOs::Linux)).unwrap();
+    launch::check_launch(&linux, &guest(TargetOs::Linux)).unwrap();
+    let reason = launch::check_launch(&linux, &guest(TargetOs::Windows)).unwrap_err();
+    let reason = reason.to_string();
+    assert!(reason.contains("only if that runs Linux"), "{reason}");
+    #[cfg(target_os = "linux")]
+    launch::check_guest_launch(&linux).unwrap();
+
+    let listen = two("", r#"network { inbound allow=#true }"#, "");
+    let listen = listen.replace("server \"s\" {", "server \"s\" {\nworkers \"shared\"");
+    let listen = load_case("container_listen", &listen, &guest(TargetOs::Linux)).unwrap();
     for refused in [
-        launch::check_launch(&policy, &container),
-        launch::check_guest_launch(&policy),
+        launch::check_launch(&listen, &guest(TargetOs::Linux)),
+        launch::check_guest_launch(&listen),
     ] {
         let reason = refused.unwrap_err().to_string();
-        assert!(
-            reason.contains("tool 'a' allows network access"),
-            "{reason}"
-        );
+        assert!(reason.contains("accept connections"), "{reason}");
+    }
+}
+
+/// What Landlock keeps by itself needs no supervisor.
+#[test]
+fn a_container_needs_a_supervisor_for_destinations_only() {
+    let container = ExecutionTarget {
+        substrate: crate::execution::ExecutionSubstrate::Container,
+        ..target(TargetOs::Linux)
+    };
+    for (rules, needed) in [
+        ("", false),
+        (r#"deny host="*""#, false),
+        (r#"allow host="*" port=443"#, false),
+        (r#"allow host="*" port=443; deny host="a.test""#, true),
+        (r#"allow host="*" port=443 proto="udp""#, true),
+        (r#"allow host="*""#, true),
+        (r#"allow host="a.test" port=443"#, true),
+        (r#"allow host="192.0.2.1" port=443"#, true),
+        (r#"allow cidr="192.0.2.0/24""#, true),
+    ] {
+        let tool = format!("network {{ {rules} }}");
+        let text = two("workers \"split\" control=\"b\"", &tool, "");
+        let policy = load_case("container_needs", &text, &container).unwrap();
+        let found = |to| launch::needs_supervisor(&policy, to);
+        assert_eq!(found(&container), needed, "{rules}");
+        assert!(!found(&target(TargetOs::Linux)), "{rules}");
     }
 }
 

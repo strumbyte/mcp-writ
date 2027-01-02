@@ -243,6 +243,10 @@ pub(crate) fn spec_run_options(spec: &LaunchSpec) -> Vec<String> {
         options.push("--name".to_string());
         options.push(name.clone());
     }
+    if spec.allow_ptrace {
+        options.push("--cap-add".to_string());
+        options.push("SYS_PTRACE".to_string());
+    }
     options
 }
 

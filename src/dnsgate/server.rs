@@ -691,7 +691,7 @@ async fn serve_tcp_connection(mut stream: TcpStream, peer: SocketAddr, core: Arc
     }
 }
 
-async fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
+pub(crate) async fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
     let mut len_buf = [0u8; 2];
     stream.read_exact(&mut len_buf).await.ok()?;
     let len = u16::from_be_bytes(len_buf) as usize;
@@ -703,7 +703,7 @@ async fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
     Some(frame)
 }
 
-async fn write_frame(stream: &mut TcpStream, msg: &[u8]) -> std::io::Result<()> {
+pub(crate) async fn write_frame(stream: &mut TcpStream, msg: &[u8]) -> std::io::Result<()> {
     let len = u16::try_from(msg.len())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "oversize answer"))?;
     stream.write_all(&len.to_be_bytes()).await?;

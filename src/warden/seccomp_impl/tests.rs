@@ -66,7 +66,8 @@ fn explicit_umask_allow_is_effective_in_the_installed_filter() {
     assert_eq!(syscall_numbers("umask"), vec![libc::SYS_umask]);
     let mut policy = Policy::default();
     policy.syscalls.allowed = vec!["umask".to_string()];
-    let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, false).unwrap();
+    let rules =
+        collect_syscall_rules(&policy, &policy.syscalls.allowed, SocketRoute::Native).unwrap();
     assert!(
         rules
             .get(&libc::SYS_umask)
@@ -173,12 +174,14 @@ fn aarch64_rename_resolves_renameat_only() {
     }
     let mut policy = Policy::default();
     policy.syscalls.allowed = vec!["renameat".to_string()];
-    let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, false).unwrap();
+    let rules =
+        collect_syscall_rules(&policy, &policy.syscalls.allowed, SocketRoute::Native).unwrap();
     assert!(rules.contains_key(&libc::SYS_renameat));
     assert!(!rules.contains_key(&libc::SYS_renameat2));
     // The flagged variant stays reachable under its own name.
     policy.syscalls.allowed = vec!["renameat2".to_string()];
-    let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, false).unwrap();
+    let rules =
+        collect_syscall_rules(&policy, &policy.syscalls.allowed, SocketRoute::Native).unwrap();
     assert!(rules.contains_key(&libc::SYS_renameat2));
 }
 
@@ -188,7 +191,8 @@ fn fork_vfork_expand_to_flag_constrained_clone() {
     // clone's flag word is pinned to the bits those operations need.
     let mut policy = Policy::default();
     policy.syscalls.allowed = vec!["fork".to_string(), "vfork".to_string()];
-    let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, false).unwrap();
+    let rules =
+        collect_syscall_rules(&policy, &policy.syscalls.allowed, SocketRoute::Native).unwrap();
     let clone_rules = rules
         .get(&libc::SYS_clone)
         .expect("fork/vfork must produce clone rules");
@@ -199,7 +203,8 @@ fn fork_vfork_expand_to_flag_constrained_clone() {
     for names in [["clone", "fork"], ["fork", "clone"]] {
         let mut policy = Policy::default();
         policy.syscalls.allowed = names.iter().map(|s| s.to_string()).collect();
-        let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, false).unwrap();
+        let rules =
+            collect_syscall_rules(&policy, &policy.syscalls.allowed, SocketRoute::Native).unwrap();
         assert!(
             rules.get(&libc::SYS_clone).is_some_and(|r| r.is_empty()),
             "explicit clone must stay unconditional for {names:?}"
@@ -229,7 +234,7 @@ fn a_policy_without_child_processes_leaves_only_threads() {
     let mut policy = without_children();
     let numbers = |policy: &Policy| {
         let names = allowed_syscall_names(policy, false);
-        collect_syscall_rules(policy, &names, false).unwrap()
+        collect_syscall_rules(policy, &names, SocketRoute::Native).unwrap()
     };
     let rules = numbers(&policy);
     assert_eq!(rules.get(&libc::SYS_clone).map(Vec::len), Some(1));
@@ -259,7 +264,7 @@ fn a_policy_without_child_processes_leaves_only_threads() {
 
 #[test]
 fn the_report_says_that_child_processes_are_refused() {
-    let grants = syscall_grant_intents(&without_children(), false, false);
+    let grants = syscall_grant_intents(&without_children(), false, SocketRoute::Native);
     let grant = |wanted: &str| {
         let found = grants
             .iter()
@@ -284,7 +289,7 @@ fn fork_pinned_reason_matches_clone_allowance() {
     let fork_grant = |names: &[&str]| {
         let mut policy = Policy::default();
         policy.syscalls.allowed = names.iter().map(|s| s.to_string()).collect();
-        syscall_grant_intents(&policy, false, false)
+        syscall_grant_intents(&policy, false, SocketRoute::Native)
             .into_iter()
             .find(|g| matches!(&g.subject, GrantSubject::Syscall { name } if name == "fork"))
             .unwrap()
@@ -311,7 +316,7 @@ fn denied_alias_closes_the_shared_syscall_number() {
     policy.syscalls.allowed = vec!["clone".to_string(), "read".to_string()];
     policy.syscalls.denied = vec!["fork".to_string()];
     let allowed = allowed_syscall_names(&policy, false);
-    let rules = collect_syscall_rules(&policy, &allowed, false).unwrap();
+    let rules = collect_syscall_rules(&policy, &allowed, SocketRoute::Native).unwrap();
     assert!(
         !rules.contains_key(&libc::SYS_clone),
         "denied fork must close the SYS_clone an allowed clone grants"
@@ -322,7 +327,7 @@ fn denied_alias_closes_the_shared_syscall_number() {
 
     // The grant report agrees: clone's only mapping is denied, so the
     // entry reports Skipped rather than Planned.
-    let grant = syscall_grant_intents(&policy, false, false)
+    let grant = syscall_grant_intents(&policy, false, SocketRoute::Native)
         .into_iter()
         .find(|g| matches!(&g.subject, GrantSubject::Syscall { name } if name == "clone"))
         .expect("clone grant intent must still be reported");
@@ -344,7 +349,7 @@ fn denied_alias_closes_the_shared_syscall_number() {
     policy.syscalls.allowed = vec!["creat".to_string(), "access".to_string()];
     policy.syscalls.denied = vec!["open".to_string()];
     let allowed = allowed_syscall_names(&policy, false);
-    let rules = collect_syscall_rules(&policy, &allowed, false).unwrap();
+    let rules = collect_syscall_rules(&policy, &allowed, SocketRoute::Native).unwrap();
     assert!(
         !rules.contains_key(&libc::SYS_openat),
         "denied open must close the SYS_openat creat shares"
@@ -425,7 +430,8 @@ fn every_host_syscall_name_produces_a_rule() {
         .map(str::to_string)
         .collect();
     assert!(policy.syscalls.allowed.len() > 300);
-    let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, false).unwrap();
+    let rules =
+        collect_syscall_rules(&policy, &policy.syscalls.allowed, SocketRoute::Native).unwrap();
     for name in &policy.syscalls.allowed {
         assert!(
             rules.contains_key(&HOST.number(name).unwrap()),
@@ -448,7 +454,7 @@ fn io_uring_grants_are_surfaced_as_dangerous() {
         .map(|s| s.to_string())
         .collect();
     for name in ["io_uring_setup", "io_uring_enter", "io_uring_register"] {
-        let grant = syscall_grant_intents(&policy, false, false)
+        let grant = syscall_grant_intents(&policy, false, SocketRoute::Native)
             .into_iter()
             .find(|g| matches!(&g.subject, GrantSubject::Syscall { name: n } if n == name))
             .unwrap_or_else(|| panic!("missing grant for {name}"));
@@ -463,7 +469,8 @@ fn io_uring_grants_are_surfaced_as_dangerous() {
         );
     }
     // The mapping itself is intact: the names still produce rules.
-    let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, false).unwrap();
+    let rules =
+        collect_syscall_rules(&policy, &policy.syscalls.allowed, SocketRoute::Native).unwrap();
     assert!(rules.contains_key(&libc::SYS_io_uring_setup));
     assert!(rules.contains_key(&libc::SYS_io_uring_enter));
     assert!(rules.contains_key(&libc::SYS_io_uring_register));
@@ -480,7 +487,9 @@ fn namespaced_socket_rule_pins_non_unix_domains() {
     policy.syscalls.allowed = vec!["socket".to_string()];
     for deny_all in [true, false] {
         policy.network.outbound.deny_all_others = deny_all;
-        let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, true).unwrap();
+        let rules =
+            collect_syscall_rules(&policy, &policy.syscalls.allowed, SocketRoute::Namespaced)
+                .unwrap();
         let socket_rules = rules
             .get(&libc::SYS_socket)
             .expect("socket grant must produce a rule");
@@ -501,13 +510,15 @@ fn namespaced_socket_rule_pins_non_unix_domains() {
     // ABI v6/v9, so the family closes at socket() creation on both
     // routes. Under an open posture it stays unconditional.
     policy.network.outbound.deny_all_others = false;
-    let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, false).unwrap();
+    let rules =
+        collect_syscall_rules(&policy, &policy.syscalls.allowed, SocketRoute::Native).unwrap();
     assert!(
         rules.get(&libc::SYS_socket).is_some_and(|r| r.is_empty()),
         "native unrestricted socket stays unconditional"
     );
     policy.network.outbound.deny_all_others = true;
-    let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, false).unwrap();
+    let rules =
+        collect_syscall_rules(&policy, &policy.syscalls.allowed, SocketRoute::Native).unwrap();
     assert_eq!(
         rules.get(&libc::SYS_socket).map(|r| r.len()),
         Some(2),
@@ -515,11 +526,100 @@ fn namespaced_socket_rule_pins_non_unix_domains() {
     );
 }
 
+/// Whether the filter lets this call through. Does what the kernel does, for
+/// the instructions that the compiler uses.
+fn lets_through(program: &BpfProgram, nr: i64, args: &[u64]) -> bool {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => 0xc000_003e_u32,
+        _ => 0xc000_00b7,
+    };
+    let mut data = Vec::from((nr as i32).to_ne_bytes());
+    data.extend(arch.to_ne_bytes());
+    data.extend([0; 8]);
+    for at in 0..6 {
+        data.extend(args.get(at).unwrap_or(&0).to_ne_bytes());
+    }
+    let (words, _) = data.as_chunks::<4>();
+    let mut value = 0;
+    let mut at = 0;
+    loop {
+        let step = &program[at];
+        at += 1;
+        let (code, k) = (u32::from(step.code), step.k);
+        let holds = match code {
+            0x06 => return k == libc::SECCOMP_RET_ALLOW,
+            0x05 => {
+                at += k as usize;
+                continue;
+            }
+            0x20 => {
+                value = u32::from_ne_bytes(words[k as usize / 4]);
+                continue;
+            }
+            0x54 => {
+                value &= k;
+                continue;
+            }
+            0x15 => value == k,
+            0x25 => value > k,
+            0x35 => value >= k,
+            other => panic!("instruction {other:#x}"),
+        };
+        at += usize::from(if holds { step.jt } else { step.jf });
+    }
+}
+
+/// Only sockets whose destinations the supervisor sees can be made.
+#[test]
+fn a_supervised_process_gets_tcp_and_udp_sockets_only() {
+    let mut policy = Policy::default();
+    policy.syscalls.allowed = ["socket", "setsockopt"].map(String::from).to_vec();
+    for deny_all in [true, false] {
+        policy.network.outbound.deny_all_others = deny_all;
+        let filter = compile_seccomp_supervised(&policy, true).unwrap();
+        for (domain, kind, protocol, opens) in [
+            (libc::AF_INET, libc::SOCK_STREAM, 0, true),
+            (
+                libc::AF_INET6,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                0,
+                true,
+            ),
+            (libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP, true),
+            (libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_ICMP, false),
+            (libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP, false),
+            (libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_MPTCP, false),
+            (libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_SCTP, false),
+            (libc::AF_UNIX, libc::SOCK_STREAM, 0, false),
+            (libc::AF_NETLINK, libc::SOCK_RAW, 0, false),
+            (libc::AF_PACKET, libc::SOCK_DGRAM, 0, false),
+            (libc::AF_VSOCK, libc::SOCK_STREAM, 0, false),
+        ] {
+            let args = [domain as u64, kind as u64, protocol as u64];
+            let allowed = lets_through(&filter, libc::SYS_socket, &args);
+            assert_eq!(allowed, opens, "{domain} {kind} {protocol}");
+        }
+        // These could send a packet by another way than its destination says.
+        for (level, option, sets) in [
+            (libc::SOL_SOCKET, libc::SO_KEEPALIVE, true),
+            (libc::IPPROTO_TCP, libc::TCP_NODELAY, true),
+            (libc::IPPROTO_IP, libc::IP_TTL, true),
+            (libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, true),
+            (libc::IPPROTO_IP, libc::IP_OPTIONS, false),
+            (libc::IPPROTO_IPV6, libc::IPV6_RTHDR, false),
+        ] {
+            let args = [3, level as u64, option as u64];
+            let allowed = lets_through(&filter, libc::SYS_setsockopt, &args);
+            assert_eq!(allowed, sets, "{level} {option}");
+        }
+    }
+}
+
 #[test]
 fn namespaced_socket_grant_reason_notes_af_unix_deny() {
     let mut policy = Policy::default();
     policy.syscalls.allowed = vec!["socket".to_string()];
-    let reason = syscall_grant_intents(&policy, false, true)
+    let reason = syscall_grant_intents(&policy, false, SocketRoute::Namespaced)
         .into_iter()
         .find(|g| matches!(&g.subject, GrantSubject::Syscall { name } if name == "socket"))
         .expect("socket grant")
@@ -529,7 +629,7 @@ fn namespaced_socket_grant_reason_notes_af_unix_deny() {
     assert!(reason.contains("AF_UNIX"), "{reason}");
     // deny_all_others does not relax the namespaced family pin.
     policy.network.outbound.deny_all_others = true;
-    let reason_deny_all = syscall_grant_intents(&policy, false, true)
+    let reason_deny_all = syscall_grant_intents(&policy, false, SocketRoute::Namespaced)
         .into_iter()
         .find(|g| matches!(&g.subject, GrantSubject::Syscall { name } if name == "socket"))
         .expect("socket grant")
@@ -539,7 +639,7 @@ fn namespaced_socket_grant_reason_notes_af_unix_deny() {
     // PR-18: the native grant under deny-all names the same AF_UNIX
     // closure — the family pin exists on both routes now. Under an
     // open posture it pins nothing and claims no pin.
-    let native_reason = syscall_grant_intents(&policy, false, false)
+    let native_reason = syscall_grant_intents(&policy, false, SocketRoute::Native)
         .into_iter()
         .find(|g| matches!(&g.subject, GrantSubject::Syscall { name } if name == "socket"))
         .expect("socket grant")
@@ -551,7 +651,7 @@ fn namespaced_socket_grant_reason_notes_af_unix_deny() {
         "native deny-all socket must disclose the AF_UNIX closure: {native_reason:?}"
     );
     policy.network.outbound.deny_all_others = false;
-    let native_open = syscall_grant_intents(&policy, false, false)
+    let native_open = syscall_grant_intents(&policy, false, SocketRoute::Native)
         .into_iter()
         .find(|g| matches!(&g.subject, GrantSubject::Syscall { name } if name == "socket"))
         .expect("socket grant")
@@ -575,7 +675,8 @@ fn namespaced_socketpair_denies_unix_datagram_escape() {
     // socket() pin.
     let mut policy = Policy::default();
     policy.syscalls.allowed = vec!["socketpair".to_string()];
-    let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, true).unwrap();
+    let rules =
+        collect_syscall_rules(&policy, &policy.syscalls.allowed, SocketRoute::Namespaced).unwrap();
     let pair_rules = rules
         .get(&libc::SYS_socketpair)
         .expect("socketpair grant must produce rules");
@@ -588,7 +689,8 @@ fn namespaced_socketpair_denies_unix_datagram_escape() {
     // denial — socketpair's domain word is not covered by the
     // socket() family pin, so the sendto escape would stay open
     // without it. `allow unix="*"` lifts it with the family opt-in.
-    let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, false).unwrap();
+    let rules =
+        collect_syscall_rules(&policy, &policy.syscalls.allowed, SocketRoute::Native).unwrap();
     assert_eq!(
         rules.get(&libc::SYS_socketpair).map(|r| r.len()),
         Some(3),
@@ -602,7 +704,12 @@ fn namespaced_socketpair_denies_unix_datagram_escape() {
         port: None,
     }];
     star_policy.syscalls.allowed = vec!["socketpair".to_string()];
-    let rules = collect_syscall_rules(&star_policy, &star_policy.syscalls.allowed, false).unwrap();
+    let rules = collect_syscall_rules(
+        &star_policy,
+        &star_policy.syscalls.allowed,
+        SocketRoute::Native,
+    )
+    .unwrap();
     assert!(
         rules
             .get(&libc::SYS_socketpair)

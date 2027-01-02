@@ -486,8 +486,32 @@ pub struct ConnectProxySession {
     pub stats: ConnectProxyStats,
 }
 
-/// The mechanism-selection record for a native Linux launch, or for a
-/// macOS process behind the CONNECT proxy — what was requested, what was
+/// What the supervisor of one process in a container counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DestinationStats {
+    pub tcp_allowed: u64,
+    pub tcp_denied: u64,
+    /// Destinations a socket sent datagrams to.
+    pub udp_flows: u64,
+    pub udp_denied: u64,
+    /// Refused datagrams that were not recorded, because of a limit.
+    pub udp_audit_suppressed: u64,
+    /// Calls for port 53, which its own name server gets.
+    pub name_server_calls: u64,
+}
+
+/// Serialized as the `destinations` member of [`MechanismSelection`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DestinationSession {
+    /// The supervisor ended while the process was still running, which stops
+    /// the process.
+    pub supervisor_lost: bool,
+    pub stats: DestinationStats,
+}
+
+/// The mechanism-selection record for a native Linux launch, for a process
+/// whose destinations are limited in a container, or for a macOS process
+/// behind the CONNECT proxy — what was requested, what was
 /// picked (or refused), and the evidence behind both. Attached to the enforcement plan as its `mechanism`
 /// member so `plan`, `--report`, and the JSONL enforcement digest all
 /// read the same facts.
@@ -522,6 +546,8 @@ pub struct MechanismSelection {
     pub namespaced: Option<NamespacedSession>,
     /// Only with the CONNECT proxy of macOS, once the process has ended.
     pub connect_proxy: Option<ConnectProxySession>,
+    /// The same of a process whose destinations are limited in a container.
+    pub destinations: Option<DestinationSession>,
 }
 
 /// The granularity of the boundary one launch gets — recorded so a

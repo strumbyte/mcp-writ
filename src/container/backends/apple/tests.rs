@@ -240,6 +240,7 @@ fn spec(image: &str) -> LaunchSpec {
         env: Vec::new(),
         unit_id_file: None,
         unit_name: None,
+        allow_ptrace: false,
     }
 }
 

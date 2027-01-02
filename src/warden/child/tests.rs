@@ -42,6 +42,8 @@ fn spawn_sh_with_stdout(
         stdout: None,
         stdout_cutoff: None,
         unotify_listener: None,
+        #[cfg(target_os = "linux")]
+        destinations: None,
         inner: RunningChildInner::Tokio(Box::new(child)),
         pgid,
         reaped: false,

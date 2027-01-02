@@ -1994,6 +1994,106 @@ async fn test_container_runs_tools_in_separate_processes() {
     launch.delete_images().await;
 }
 
+/// Each tool reaches only what it may, by address, port and protocol, and
+/// can look up only the names it may use.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_container_limits_destinations_of_separate_processes() {
+    let _lock = DOCKER_LOCK.lock().await;
+    let Some(launch) = ReportLaunch::prepare_workers().await else {
+        return;
+    };
+    // An address of this machine that a container reaches too.
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("192.0.2.1:9").unwrap();
+    let here = probe.local_addr().unwrap().ip();
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let tcp = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let _ = std::io::Write::write_all(&mut stream.unwrap(), b"x");
+        }
+    });
+    let echo = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let udp = echo.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut data = [0; 16];
+        while let Ok((len, from)) = echo.recv_from(&mut data) {
+            let _ = echo.send_to(&data[..len], from);
+        }
+    });
+
+    let mut policy = WORKER_POLICY.replace(
+        r#"allow "uname""#,
+        r#"allow "socket" "connect" "bind" "sendto" "sendmsg" "sendmmsg" "recvfrom" "recvmsg"
+    allow "setsockopt" "getsockopt" "getsockname" "getpeername" "uname""#,
+    );
+    for (tool, rules) in [
+        (
+            "a",
+            format!(r#"allow cidr="{here}/32" port={tcp} argument=#false"#),
+        ),
+        (
+            "b",
+            format!(
+                r#"allow cidr="{here}/32" port={udp} proto="udp" argument=#false
+        allow host="example.com" port=443 argument=#false"#
+            ),
+        ),
+    ] {
+        let start = format!(r#"tool "{tool}" {{ "#);
+        assert!(policy.contains(&start));
+        policy = policy.replace(&start, &format!("{start}network {{ {rules} }}\n"));
+    }
+    std::fs::write(&launch.policy_path, policy).unwrap();
+
+    // In hexadecimal digits, for the guard would refuse the call by itself.
+    let to = |op: &str, to: String| {
+        let hex: String = to.bytes().map(|b| format!("{b:02x}")).collect();
+        format!(r#""op":"{op}","hex":"{hex}""#)
+    };
+    let stream = to("dial", format!("{here}:{tcp}"));
+    let datagram = to("datagram", format!("{here}:{udp}"));
+    let allowed = to("dial_plain", "example.com:443".to_string());
+    let other = to("dial_plain", "example.org:443".to_string());
+    let bounding = to("bounding", "19".to_string());
+    let calls = [
+        ("a", &*stream),
+        ("a", &datagram),
+        ("b", &stream),
+        ("b", &datagram),
+        ("c", &stream),
+        ("c", &datagram),
+        ("b", &allowed),
+        ("b", &other),
+        ("a", &bounding),
+    ];
+    let (said, report, audit) = launch.talk(&calls).await;
+    let results: Vec<_> = said.iter().map(|(_, said)| said.as_str()).collect();
+    let refused = "PermissionError";
+    assert_eq!(
+        results[..6],
+        ["ok", refused, refused, "ok", refused, refused],
+        "{audit}"
+    );
+    // Whether the name exists depends on where this runs.
+    let lookup = |name: &str| {
+        let name = format!("name={name}");
+        let mut lines = audit.lines().filter(|line| line.contains(&name));
+        lines
+            .next()
+            .unwrap_or_else(|| panic!("{audit}"))
+            .to_string()
+    };
+    assert!(lookup("example.com").contains(r#""action":"allowed""#));
+    assert!(lookup("example.org").contains(r#""action":"denied""#));
+    // The runner has CAP_SYS_PTRACE, and the processes do not.
+    assert_eq!(results[8], "0", "{results:?}");
+    assert_eq!(guest_workers(&report), ["a exited", "b exited", "c exited"]);
+    assert!(report.contains("linux-destinations"), "{report}");
+    launch.delete_images().await;
+}
+
 // ─── Test 5: run-image --report refuses a legacy runner ──────────────────────
 
 #[tokio::test]

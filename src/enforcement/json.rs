@@ -554,6 +554,26 @@ fn write_mechanism(
             }),
         ),
         None => f.member("connect_proxy", JsonNull),
+    }?;
+    match &m.destinations {
+        Some(d) => f.member(
+            "destinations",
+            nojson::object(|f| {
+                f.member("supervisor_lost", d.supervisor_lost)?;
+                f.member(
+                    "stats",
+                    nojson::object(|f| {
+                        f.member("tcp_allowed", d.stats.tcp_allowed)?;
+                        f.member("tcp_denied", d.stats.tcp_denied)?;
+                        f.member("udp_flows", d.stats.udp_flows)?;
+                        f.member("udp_denied", d.stats.udp_denied)?;
+                        f.member("udp_audit_suppressed", d.stats.udp_audit_suppressed)?;
+                        f.member("name_server_calls", d.stats.name_server_calls)
+                    }),
+                )
+            }),
+        ),
+        None => f.member("destinations", JsonNull),
     }
 }
 

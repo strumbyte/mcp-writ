@@ -34,6 +34,7 @@ use crate::enforcement::ProcessGrant;
 use crate::error::WardenError;
 use crate::policy::Policy;
 
+use super::seccomp_impl::SocketRoute;
 use super::{cgroup, landlock_impl, seccomp_impl};
 
 // ---------------------------------------------------------------------------
@@ -315,8 +316,8 @@ pub(super) struct LinuxSandboxBits {
     /// only on routes whose setup needs privilege the untrusted image
     /// must never inherit (`ebpf-run`).
     pub(super) demote: Option<CredDrop>,
-    /// The process is one of several of a server: see
-    /// [`siblings`](super::siblings).
+    /// The process is one of several of a server, or has a supervisor that
+    /// needs such a capability: see [`siblings`](super::siblings).
     pub(super) apart: bool,
 }
 
@@ -350,13 +351,14 @@ pub(crate) struct CredDrop {
 pub(super) fn prepare_linux_child_sandbox(
     policy: &Policy,
 ) -> Result<LinuxSandboxBits, WardenError> {
-    prepare_linux_child_sandbox_for_launch(policy, false, None)
+    prepare_linux_child_sandbox_for_launch(policy, false, None, false)
 }
 
 pub(super) fn prepare_linux_child_sandbox_for_launch(
     policy: &Policy,
     guest_entrypoint: bool,
     discovery: Option<&super::DiscoveryGrants>,
+    supervised: bool,
 ) -> Result<LinuxSandboxBits, WardenError> {
     seccomp_impl::require_execve_allowance(policy)?;
     // `require_lifetime_boundary` needs the fs boundary *enforced*,
@@ -399,18 +401,30 @@ pub(super) fn prepare_linux_child_sandbox_for_launch(
              boundary",
         ));
     }
-    let landlock = landlock_impl::create_landlock_ruleset_for_launch(policy, discovery)?;
-    let allows_execve = seccomp_impl::policy_allows_execve(policy);
-    let seccomp_program = if allows_execve {
-        seccomp_impl::compile_seccomp(policy)?
+    let landlock = if supervised {
+        landlock_impl::create_landlock_ruleset_supervised(policy, discovery)?
     } else {
-        seccomp_impl::compile_seccomp_for_spawn(policy)?
+        landlock_impl::create_landlock_ruleset_for_launch(policy, discovery)?
+    };
+    let allows_execve = seccomp_impl::policy_allows_execve(policy);
+    let (seccomp_program, route) = if supervised {
+        (
+            seccomp_impl::compile_seccomp_supervised(policy, !allows_execve)?,
+            SocketRoute::Supervised,
+        )
+    } else if allows_execve {
+        (seccomp_impl::compile_seccomp(policy)?, SocketRoute::Native)
+    } else {
+        (
+            seccomp_impl::compile_seccomp_for_spawn(policy)?,
+            SocketRoute::Native,
+        )
     };
     let mut grants = landlock.grants;
     grants.extend(seccomp_impl::syscall_grant_intents(
         policy,
         !allows_execve,
-        false,
+        route,
     ));
     Ok(LinuxSandboxBits {
         landlock_ruleset: Some(landlock.ruleset),
@@ -570,7 +584,7 @@ pub(super) fn prepare_linux_child_sandbox_ebpf(
     grants.extend(seccomp_impl::syscall_grant_intents(
         policy,
         !allows_execve,
-        false,
+        SocketRoute::Native,
     ));
     Ok(LinuxSandboxBits {
         landlock_ruleset: Some(landlock.ruleset),
@@ -620,7 +634,7 @@ pub(super) fn prepare_linux_child_sandbox_namespaced(
     grants.extend(seccomp_impl::syscall_grant_intents(
         policy,
         !allows_execve,
-        true,
+        SocketRoute::Namespaced,
     ));
     Ok(LinuxSandboxBits {
         landlock_ruleset: Some(landlock.ruleset),

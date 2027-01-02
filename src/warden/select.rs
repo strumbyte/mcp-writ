@@ -364,6 +364,7 @@ impl LinuxSelection {
                 detail: p.detail.clone(),
             }),
             connect_proxy: None,
+            destinations: None,
             // The `namespaced` session member exists on the namespaced
             // route only — pre-allocated so the report's finalize step
             // can fill `stats`/`sandbox_applied` in place.
@@ -1645,7 +1646,7 @@ fn host_has_v6() -> bool {
 /// candidates the host cannot dial are skipped (an unreachable
 /// upstream would only arm a gate that answers SERVFAIL anyway —
 /// and `None` keeps name-bound rules honest at selection).
-fn resolv_conf_upstream() -> Option<SocketAddr> {
+pub(crate) fn resolv_conf_upstream() -> Option<SocketAddr> {
     let body = std::fs::read_to_string("/etc/resolv.conf").ok()?;
     for line in body.lines() {
         let line = line.trim();

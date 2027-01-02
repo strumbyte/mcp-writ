@@ -6,7 +6,7 @@ use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// Block until a task under the filter performs a watched syscall.
-pub(super) fn notify_recv(listener: RawFd) -> io::Result<libc::seccomp_notif> {
+pub(in crate::warden) fn notify_recv(listener: RawFd) -> io::Result<libc::seccomp_notif> {
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let mut notif: libc::seccomp_notif = unsafe { std::mem::zeroed() };
     // Safety: `notif` is live and sized per the kernel ABI.
@@ -24,7 +24,7 @@ pub(super) fn notify_recv(listener: RawFd) -> io::Result<libc::seccomp_notif> {
 /// cookie value itself. Passing the value makes the kernel read an
 /// arbitrary userspace address and fail with EFAULT, which would drop
 /// every live notification unanswered.
-pub(super) fn notify_id_valid(listener: RawFd, id: u64) -> bool {
+pub(in crate::warden) fn notify_id_valid(listener: RawFd, id: u64) -> bool {
     // Safety: `id` is a live u64 the kernel reads for the call.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
@@ -38,7 +38,10 @@ pub(super) fn notify_id_valid(listener: RawFd, id: u64) -> bool {
 
 /// Deliver the response to a pending notification. `ENOENT` means the
 /// triggering task died in the meantime — counted, not fatal.
-pub(super) fn notify_send(listener: RawFd, resp: &libc::seccomp_notif_resp) -> io::Result<()> {
+pub(in crate::warden) fn notify_send(
+    listener: RawFd,
+    resp: &libc::seccomp_notif_resp,
+) -> io::Result<()> {
     // Safety: `resp` is live and sized per the kernel ABI.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let rc = unsafe { libc::ioctl(listener, libc::SECCOMP_IOCTL_NOTIF_SEND, resp) };
@@ -50,7 +53,7 @@ pub(super) fn notify_send(listener: RawFd, resp: &libc::seccomp_notif_resp) -> i
 
 /// Read exactly `buf.len()` bytes at `addr` in task `pid`'s address
 /// space (works on a thread id too — the memory is shared).
-pub(super) fn read_remote(pid: u32, addr: u64, buf: &mut [u8]) -> io::Result<()> {
+pub(in crate::warden) fn read_remote(pid: u32, addr: u64, buf: &mut [u8]) -> io::Result<()> {
     let local = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
@@ -87,7 +90,7 @@ pub(super) fn read_remote(pid: u32, addr: u64, buf: &mut [u8]) -> io::Result<()>
     Ok(())
 }
 
-pub(super) fn notif_resp_continue(id: u64) -> libc::seccomp_notif_resp {
+pub(in crate::warden) fn notif_resp_continue(id: u64) -> libc::seccomp_notif_resp {
     libc::seccomp_notif_resp {
         id,
         val: 0,
@@ -100,7 +103,7 @@ pub(super) fn notif_resp_continue(id: u64) -> libc::seccomp_notif_resp {
 /// already ran the operation on the task's behalf, so the response
 /// returns the emulated result (0) without letting the kernel re-run
 /// the syscall on possibly-mutated arguments.
-pub(super) fn notif_resp_result(id: u64, val: i64) -> libc::seccomp_notif_resp {
+pub(in crate::warden) fn notif_resp_result(id: u64, val: i64) -> libc::seccomp_notif_resp {
     libc::seccomp_notif_resp {
         id,
         val,
@@ -159,7 +162,7 @@ fn pidfd_open_thread(pid: u32) -> io::Result<RawFd> {
 /// sibling raced the fd closed (the native connect would have failed
 /// the same way), `EPERM` a ptrace-scope or credential boundary —
 /// refused by fail-closed policy.
-pub(super) fn pin_child_fd(pid: u32, fd: u64) -> io::Result<OwnedFd> {
+pub(in crate::warden) fn pin_child_fd(pid: u32, fd: u64) -> io::Result<OwnedFd> {
     let pidfd = pidfd_open_thread(pid)?;
     // Safety: syscall args are scalars; `pidfd` is closed on every
     // path and `dup` is wrapped into an owned fd on success.
@@ -197,7 +200,7 @@ const EMU_CONNECT_TIMEOUT_MS: i32 = 30_000;
 /// restored, so the residual is a co-sandboxed thread briefly seeing
 /// its own supervised socket misbehave — acceptable inside one trust
 /// domain.
-pub(super) fn emulate_connect(sock: OwnedFd, sockaddr: &[u8]) -> io::Result<i32> {
+pub(in crate::warden) fn emulate_connect(sock: OwnedFd, sockaddr: &[u8]) -> io::Result<i32> {
     let dup = sock.as_raw_fd();
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let saved = unsafe { libc::fcntl(dup, libc::F_GETFL) };
@@ -356,7 +359,7 @@ fn connect_retry(dup: RawFd, sockaddr: &[u8]) -> i32 {
     }
 }
 
-pub(super) fn notif_resp_error(id: u64, errno: i32) -> libc::seccomp_notif_resp {
+pub(in crate::warden) fn notif_resp_error(id: u64, errno: i32) -> libc::seccomp_notif_resp {
     libc::seccomp_notif_resp {
         id,
         val: -1,

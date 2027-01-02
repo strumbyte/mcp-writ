@@ -716,6 +716,8 @@ pub(crate) async fn spawn_namespaced_attempt(
             #[cfg(unix)]
             post_exit_sweep_second: None,
             unotify_listener: None,
+            #[cfg(target_os = "linux")]
+            destinations: None,
             lifetime_cgroup,
             namespaced: Some(Box::new(NamespacedRuntime {
                 proxy: proxy_task,
@@ -804,6 +806,8 @@ pub(in crate::warden) fn launch_with_lifetime_boundary(
         post_exit_sweep_first: None,
         post_exit_sweep_second: None,
         unotify_listener: None,
+        #[cfg(target_os = "linux")]
+        destinations: None,
         lifetime_cgroup: None,
         namespaced: None,
         namespaced_report: None,

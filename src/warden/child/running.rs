@@ -38,7 +38,7 @@ pub(crate) struct NamespacedRuntime {
     pub proxy_finished: bool,
 }
 
-/// Why a process is stopped whose egress proxy ended before it.
+/// Why a process is stopped whose egress proxy, or supervisor, ended before it.
 #[cfg(unix)]
 pub(crate) const EGRESS_PROXY_LOST: &str =
     "egress proxy task ended while the workload was still running (fail-closed)";
@@ -122,6 +122,9 @@ pub struct RunningChild {
     /// takes it and answers the notifications it reports — leaving it
     /// makes the kernel fail every watched syscall `ENOSYS`.
     pub(crate) unotify_listener: Option<std::fs::File>,
+    /// Linux only: answers the network calls of the process.
+    #[cfg(target_os = "linux")]
+    pub(crate) destinations: Option<super::super::destinations::DestinationsRuntime>,
     /// Linux only: the private cgroup v2 subtree this launch's leader
     /// was adopted into — the non-escapable descendant boundary
     /// (`cgroup.kill` covers setsid'd daemons and reparented orphans
@@ -478,6 +481,15 @@ impl RunningChild {
             session.proxy_lost = source.proxy_lost.load(std::sync::atomic::Ordering::Relaxed);
             session.stats = Some(source.stats.snapshot());
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.refresh_proxy_state();
+            if let Some(supervisor) = &self.destinations
+                && let Some(mechanism) = plan.mechanism.as_mut()
+            {
+                mechanism.destinations = Some(supervisor.session());
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             self.refresh_proxy_state();
@@ -497,7 +509,8 @@ impl RunningChild {
         #[cfg(target_os = "linux")]
         return self
             .namespaced_report_source()
-            .is_some_and(|source| source.proxy_lost.load(std::sync::atomic::Ordering::Relaxed));
+            .is_some_and(|source| source.proxy_lost.load(std::sync::atomic::Ordering::Relaxed))
+            || self.destinations.as_ref().is_some_and(|d| d.is_lost());
         #[cfg(target_os = "macos")]
         {
             self.refresh_proxy_state();
@@ -537,6 +550,12 @@ impl RunningChild {
         {
             ns.proxy_lost
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if leader_live
+            && let Some(supervisor) = &self.destinations
+            && supervisor.has_failed()
+        {
+            supervisor.mark_lost();
         }
     }
 
@@ -950,15 +969,35 @@ impl RunningChild {
         }
         #[cfg(target_os = "linux")]
         if !self.reaped {
-            linux_sweep_group_after_exit(
+            let failed = self.destinations.as_ref().map(|d| d.failed());
+            let failed = async move {
+                match failed {
+                    Some(failed) => failed.await,
+                    None => std::future::pending().await,
+                }
+            };
+            let sweep = linux_sweep_group_after_exit(
                 &self.inner,
                 self.pgid,
                 self.reaped,
                 &self.lifetime_cgroup,
                 &self.sweep_coordinator,
                 exit_observed,
-            )
-            .await;
+            );
+            tokio::pin!(sweep);
+            tokio::select! {
+                () = &mut sweep => {}
+                () = failed => {
+                    // With the process gone, the end of its supervisor is no loss.
+                    if !matches!(self.exited_unreaped(), Ok(true)) {
+                        if let Some(supervisor) = &self.destinations {
+                            supervisor.mark_lost();
+                        }
+                        return NaturalExit::SupervisionLost(EGRESS_PROXY_LOST);
+                    }
+                    sweep.await;
+                }
+            }
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         if !self.reaped {
@@ -1034,6 +1073,9 @@ impl RunningChild {
             }
             if let Some(ns) = self.namespaced.take() {
                 drop(ns.tun);
+            }
+            if let Some(supervisor) = self.destinations.as_mut() {
+                supervisor.stop().await;
             }
         }
         #[cfg(target_os = "macos")]

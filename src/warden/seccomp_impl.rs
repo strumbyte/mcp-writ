@@ -12,6 +12,19 @@ use crate::error::WardenError;
 use crate::linux_syscalls::{self, HOST};
 use crate::policy::Policy;
 
+/// What keeps the sockets of a process to their destinations, beside this
+/// filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketRoute {
+    /// Landlock, which knows only ports of TCP.
+    Native,
+    /// A network namespace of its own.
+    Namespaced,
+    /// The supervisor of [`super::destinations`], which makes the calls that
+    /// name one.
+    Supervised,
+}
+
 /// Compile a seccomp-BPF program based on the given policy.
 ///
 /// This compiles the BPF filter in the parent process (before fork),
@@ -22,7 +35,7 @@ use crate::policy::Policy;
 /// allows exec (`compile_seccomp_for_spawn` is the sibling for the
 /// spawn-exec injection case).
 pub fn compile_seccomp(policy: &Policy) -> Result<BpfProgram, WardenError> {
-    compile_seccomp_inner(policy, false, false)
+    compile_seccomp_inner(policy, false, SocketRoute::Native)
 }
 
 /// PR-09 namespaced variant — identical rules except the `socket()`
@@ -33,7 +46,15 @@ pub(super) fn compile_seccomp_inner_namespaced(
     policy: &Policy,
     allow_startup_exec: bool,
 ) -> Result<BpfProgram, WardenError> {
-    compile_seccomp_inner(policy, allow_startup_exec, true)
+    compile_seccomp_inner(policy, allow_startup_exec, SocketRoute::Namespaced)
+}
+
+/// For a process whose destinations a supervisor limits.
+pub(super) fn compile_seccomp_supervised(
+    policy: &Policy,
+    allow_startup_exec: bool,
+) -> Result<BpfProgram, WardenError> {
+    compile_seccomp_inner(policy, allow_startup_exec, SocketRoute::Supervised)
 }
 
 /// Seccomp filter used for the initial spawn exec.
@@ -45,7 +66,7 @@ pub(super) fn compile_seccomp_inner_namespaced(
 /// grant reason spell this out; the earlier "post-exec filter" idea was
 /// never wired into the apply pipeline and its helper was removed.
 pub fn compile_seccomp_for_spawn(policy: &Policy) -> Result<BpfProgram, WardenError> {
-    compile_seccomp_inner(policy, true, false)
+    compile_seccomp_inner(policy, true, SocketRoute::Native)
 }
 
 /// The normalized syscall name list for one filter: the policy's
@@ -86,8 +107,10 @@ fn allowed_syscall_names(policy: &Policy, allow_startup_exec: bool) -> Vec<Strin
 pub fn syscall_grant_intents(
     policy: &Policy,
     allow_startup_exec: bool,
-    namespaced: bool,
+    route: SocketRoute,
 ) -> Vec<ProcessGrant> {
+    let namespaced = route == SocketRoute::Namespaced;
+    let supervised = route == SocketRoute::Supervised;
     let mut grants = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let allowed = allowed_syscall_names(policy, allow_startup_exec);
@@ -158,7 +181,13 @@ pub fn syscall_grant_intents(
             reason.push("dangerous syscall explicitly allowed by policy".to_string());
         }
         if name == "socket" {
-            if namespaced {
+            if supervised {
+                reason.push(
+                    "restricted to TCP and UDP over AF_INET/AF_INET6; the supervisor judges \
+                     where they go"
+                        .to_string(),
+                );
+            } else if namespaced {
                 reason.push(
                     "socket() narrowed to AF_INET/AF_INET6 only — AF_UNIX, \
                      AF_VSOCK, AF_PACKET and AF_NETLINK stay denied: unix \
@@ -194,8 +223,11 @@ pub fn syscall_grant_intents(
                 );
             }
         }
+        if name == "setsockopt" && supervised {
+            reason.push("options that route through other hosts stay denied".to_string());
+        }
         if matches!(name.as_str(), "sendto" | "sendmsg" | "sendmmsg")
-            && !namespaced
+            && route == SocketRoute::Native
             && policy.network.outbound.deny_all_others
         {
             reason.push(
@@ -207,7 +239,7 @@ pub fn syscall_grant_intents(
             );
         }
         if name == "socketpair" {
-            let unix_star = !namespaced
+            let unix_star = route == SocketRoute::Native
                 && policy
                     .network
                     .outbound
@@ -220,7 +252,7 @@ pub fn syscall_grant_intents(
                      family in"
                         .to_string(),
                 );
-            } else if namespaced || policy.network.outbound.deny_all_others {
+            } else if route != SocketRoute::Native || policy.network.outbound.deny_all_others {
                 reason.push(
                     "AF_UNIX SOCK_DGRAM denied — a datagram pair can sendto(2) any \
                      unix pathname the socket() pin cannot reach; stream/seqpacket \
@@ -304,14 +336,14 @@ fn without_clone3(program: BpfProgram) -> BpfProgram {
 fn compile_seccomp_inner(
     policy: &Policy,
     allow_startup_exec: bool,
-    namespaced: bool,
+    route: SocketRoute,
 ) -> Result<BpfProgram, WardenError> {
     let allowed_syscalls = allowed_syscall_names(policy, allow_startup_exec);
 
     // Translate policy syscall names to numeric rules, dropping any nr a
     // denied name resolves to — aliases share numbers (`deny "fork"` and
     // `allow "clone"` both reach SYS_clone).
-    let rules = collect_syscall_rules(policy, &allowed_syscalls, namespaced)?;
+    let rules = collect_syscall_rules(policy, &allowed_syscalls, route)?;
 
     // Step 3: Determine target architecture.
     let arch = target_arch()?;
@@ -365,8 +397,10 @@ fn denied_syscall_numbers(policy: &Policy) -> std::collections::HashSet<i64> {
 fn collect_syscall_rules(
     policy: &Policy,
     allowed_syscalls: &[String],
-    namespaced: bool,
+    route: SocketRoute,
 ) -> Result<BTreeMap<i64, Vec<SeccompRule>>, WardenError> {
+    let namespaced = route == SocketRoute::Namespaced;
+    let supervised = route == SocketRoute::Supervised;
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     let denied_nrs = denied_syscall_numbers(policy);
 
@@ -423,8 +457,13 @@ fn collect_syscall_rules(
             //   can express it).
             // Under an open posture the native route pins nothing —
             // matching the unrestricted TCP the posture promises.
-            let pin_socket = namespaced || policy.network.outbound.deny_all_others;
-            if name == "socket" && pin_socket {
+            let pin_socket =
+                route != SocketRoute::Native || policy.network.outbound.deny_all_others;
+            if name == "socket" && supervised {
+                rules.insert(nr, supervised_sockets()?);
+            } else if name == "setsockopt" && supervised {
+                rules.insert(nr, supervised_options()?);
+            } else if name == "socket" && pin_socket {
                 const SOCK_TYPE_MASK: u64 = 0xf;
                 let cond = |arg: u8, op: SeccompCmpOp, value: u64| {
                     SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value).map_err(|e| {
@@ -512,7 +551,7 @@ fn collect_syscall_rules(
                 // native posture pins nothing here either — the pair
                 // buys no mediation the unrestricted socket() does not
                 // already waive.
-                let unix_star = !namespaced
+                let unix_star = route == SocketRoute::Native
                     && policy
                         .network
                         .outbound
@@ -562,8 +601,7 @@ fn collect_syscall_rules(
                     );
                 }
             } else if matches!(name.as_str(), "sendto" | "sendmsg" | "sendmmsg")
-                && !namespaced
-                && policy.network.outbound.deny_all_others
+                && (supervised || !namespaced && policy.network.outbound.deny_all_others)
             {
                 // Destination-bearing sends on the restricted native
                 // route: the socket() pin already denies unconnected
@@ -647,6 +685,78 @@ fn collect_syscall_rules(
 
     Ok(rules)
 }
+
+/// Or-bound rules, each an and-bound list of `(argument, operator, value)`.
+fn rules_of(
+    rules: &[Vec<(u8, SeccompCmpOp, i32)>],
+) -> Result<Vec<SeccompRule>, seccompiler::BackendError> {
+    let rule = |conditions: &Vec<(u8, SeccompCmpOp, i32)>| {
+        let conditions = conditions.iter().map(|(arg, op, value)| {
+            SeccompCondition::new(*arg, SeccompCmpArgLen::Dword, op.clone(), *value as u64)
+        });
+        SeccompRule::new(conditions.collect::<Result<_, _>>()?)
+    };
+    rules.iter().map(rule).collect()
+}
+
+fn supervised_rules(
+    name: &str,
+    rules: &[Vec<(u8, SeccompCmpOp, i32)>],
+) -> Result<Vec<SeccompRule>, WardenError> {
+    rules_of(rules).map_err(|e| {
+        WardenError::sandbox_setup(
+            crate::error::SandboxStage::Prepare,
+            format!("seccomp {name} rule: {e}"),
+        )
+    })
+}
+
+/// TCP and UDP, which the supervisor can judge. Not MPTCP, which connects to
+/// more addresses than it was given.
+fn supervised_sockets() -> Result<Vec<SeccompRule>, WardenError> {
+    let mut rules = Vec::new();
+    for family in [libc::AF_INET, libc::AF_INET6] {
+        for (kind, protocol) in [
+            (libc::SOCK_STREAM, libc::IPPROTO_TCP),
+            (libc::SOCK_DGRAM, libc::IPPROTO_UDP),
+        ] {
+            for protocol in [0, protocol] {
+                rules.push(vec![
+                    (0, SeccompCmpOp::Eq, family),
+                    (1, SeccompCmpOp::MaskedEq(0xf), kind),
+                    (2, SeccompCmpOp::Eq, protocol),
+                ]);
+            }
+        }
+    }
+    supervised_rules("socket", &rules)
+}
+
+/// All options but those that send packets to another host than the one the
+/// supervisor sees.
+fn supervised_options() -> Result<Vec<SeccompRule>, WardenError> {
+    use SeccompCmpOp::{Eq, Ne};
+    const LEVEL: u8 = 1;
+    const OPTION: u8 = 2;
+    let (v4, v6) = (libc::IPPROTO_IP, libc::IPPROTO_IPV6);
+    supervised_rules(
+        "setsockopt",
+        &[
+            vec![(LEVEL, Ne, v4), (LEVEL, Ne, v6)],
+            vec![(LEVEL, Eq, v4), (OPTION, Ne, libc::IP_OPTIONS)],
+            vec![
+                (LEVEL, Eq, v6),
+                (OPTION, Ne, libc::IPV6_RTHDR),
+                (OPTION, Ne, IPV6_2292PKTOPTIONS),
+                (OPTION, Ne, IPV6_FLOWLABEL_MGR),
+            ],
+        ],
+    )
+}
+
+/// Both take options of whole packets; libc does not export them.
+const IPV6_2292PKTOPTIONS: i32 = 6;
+const IPV6_FLOWLABEL_MGR: i32 = 32;
 
 /// Matches a `clone` that adds a thread to the calling process.
 fn thread_only() -> Result<SeccompRule, WardenError> {
