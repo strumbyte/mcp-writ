@@ -292,6 +292,10 @@ fn effective_field_map(policy: &Policy) -> BTreeMap<String, Vec<String>> {
         scalar(policy.network.inbound.allow_listen),
     );
     put(
+        "defaults.network.system-certificate-check",
+        scalar(policy.network.system_certificate_check),
+    );
+    put(
         "defaults.network.egress",
         policy
             .network

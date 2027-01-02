@@ -427,6 +427,28 @@ fn test_profile_redefinition_warns() {
     );
 }
 
+// A profile can consist of one setting that is no rule.
+#[test]
+fn a_lost_network_setting_of_a_profile_warns() {
+    let dir = make_test_dir("prov_profile_setting");
+    for setting in ["inbound", "system-certificate-check"] {
+        let base = format!(
+            "policy version=4\nprofile \"net\" {{ network {{ {setting} allow=#true }} }}\n\
+             server \"s\" {{ tool \"fetch\" {{}} }}\n"
+        );
+        std::fs::write(dir.join("base.kdl"), base).unwrap();
+        std::fs::write(
+            dir.join("child.kdl"),
+            "extends \"base.kdl\"\npolicy version=4\n\
+             profile \"net\" { network { allow host=\"b.test\" port=443 } }\n",
+        )
+        .unwrap();
+        let (_policy, diag) = scanned(&dir);
+        let replaced = warnings_of_kind(&diag, LoadWarningKind::Replaced);
+        assert_eq!(replaced.len(), 1, "{setting}: {replaced:?}");
+    }
+}
+
 // A child file that restates the *identical* profile layer loses
 // nothing — it is a `set`, not a replacement warning.
 #[test]

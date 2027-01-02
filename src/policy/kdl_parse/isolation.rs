@@ -197,6 +197,9 @@ fn parse_server_runtime(
             if rules.get("inbound").is_some() {
                 grants.inbound = Some(parsed.inbound.allow_listen);
             }
+            if rules.get(super::leaves::CERTIFICATE_CHECK).is_some() {
+                grants.system_certificate_check = Some(parsed.system_certificate_check);
+            }
             grants.outbound = parsed.outbound;
             // The posture travels in `open_egress`; the rule set itself
             // always starts closed.

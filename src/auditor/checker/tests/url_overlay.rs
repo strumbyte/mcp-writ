@@ -81,6 +81,7 @@ fn test_r05_url_backslash_host_spoofing() {
         allow_specified: true,
         scoped: Vec::new(),
         inbound: None,
+        system_certificate_check: None,
     });
     policy.tools = vec![fetch];
 
@@ -115,6 +116,7 @@ fn test_s08_url_percent_encoding_and_control_characters() {
         allow_specified: false,
         scoped: Vec::new(),
         inbound: None,
+        system_certificate_check: None,
     });
     policy.tools = vec![fetch];
 

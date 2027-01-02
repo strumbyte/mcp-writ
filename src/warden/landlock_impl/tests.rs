@@ -352,7 +352,7 @@ fn test_network_policy_ports_are_collectable() {
             egress_rules: vec![],
             nat64_prefixes: Vec::new(),
         },
-        inbound: Default::default(),
+        ..NetworkPolicy::default()
     };
 
     assert_eq!(policy.network.outbound.tcp_port_rules(), vec![80, 443]);

@@ -130,6 +130,27 @@ mod tests {
     }
 
     #[test]
+    fn a_change_replaces_every_spelling_of_a_name() {
+        let pair = |key: &str, value: &str| (key.into(), value.into());
+        let mut pairs = vec![
+            pair("Http_Proxy", "http://elsewhere.test"),
+            pair("HTTP_PROXY", "http://elsewhere.test"),
+            pair("No_Proxy", "*"),
+            pair("NO_PROXY", "*"),
+            pair("PATH", "x"),
+        ];
+        let proxy = || Some("http://127.0.0.1:1".to_string());
+        let changes = vec![
+            ("http_proxy", proxy()),
+            ("HTTP_PROXY", proxy()),
+            ("no_proxy", None),
+        ];
+        crate::warden::env::change_env(&mut pairs, &changes);
+        let expected = vec![pair("PATH", "x"), pair("HTTP_PROXY", "http://127.0.0.1:1")];
+        assert_eq!(pairs, expected);
+    }
+
+    #[test]
     fn drive_current_directory_keys_are_kept() {
         use std::ffi::OsString;
         assert!(

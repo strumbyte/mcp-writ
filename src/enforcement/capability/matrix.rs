@@ -634,6 +634,11 @@ pub const MACOS_CONNECT_PROXY: MechanismCapability = MechanismCapability {
     optional: &[],
     deficiencies: &[
         "TCP only — the profile denies all UDP egress outright",
+        "programs that have trustd of macOS verify certificates, such as those in \
+         Go, verify no server unless the policy says `system-certificate-check \
+         allow=#true`; that opens a way around the proxy, because trustd fetches \
+         what the URLs in a certificate name, from any web server and for any \
+         process that asks",
         "a client that ignores the injected proxy env gets out only through the \
          library that `run` loads into it, which programs of macOS itself and \
          some signed ones do not load; without it, and under `macos-proxy-run`, \

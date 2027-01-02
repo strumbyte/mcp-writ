@@ -448,6 +448,14 @@ pub(super) fn merge_tool_network(
         base_net.inbound = over_net.inbound;
         prov.set(format!("{key}.network.inbound"), file, line);
     }
+    if over_net.system_certificate_check.is_some() {
+        base_net.system_certificate_check = over_net.system_certificate_check;
+        prov.set(
+            format!("{key}.network.system-certificate-check"),
+            file,
+            line,
+        );
+    }
     for denied in &over_net.denied_hosts {
         if !base_net.denied_hosts.contains(denied) {
             base_net.denied_hosts.push(denied.clone());
@@ -581,6 +589,7 @@ pub(crate) fn tool_network_base(
             || !global_net.outbound.allowed_cidrs.is_empty(),
         scoped: Vec::new(),
         inbound: None,
+        system_certificate_check: None,
     };
     crate::policy::apply_tool_network_deny_precedence(&mut network);
     network

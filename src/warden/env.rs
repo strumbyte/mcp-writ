@@ -553,12 +553,14 @@ fn env_key_eq(a: &OsStr, b: &OsStr) -> bool {
 #[cfg(any(target_os = "macos", windows, test))]
 pub(super) type EnvChanges = Vec<(&'static str, Option<String>)>;
 
+/// An inherited block can have a name in several spellings. All of them go, so
+/// that the process finds only the new value.
 #[cfg(windows)]
 pub(super) fn change_env(pairs: &mut Vec<(OsString, OsString)>, changes: &EnvChanges) {
     for (name, value) in changes {
-        match value {
-            Some(value) => upsert_env(pairs, name.into(), value.into()),
-            None => pairs.retain(|(key, _)| !env_key_eq(key, OsStr::new(name))),
+        pairs.retain(|(key, _)| !env_key_eq(key, OsStr::new(name)));
+        if let Some(value) = value {
+            pairs.push((name.into(), value.into()));
         }
     }
 }

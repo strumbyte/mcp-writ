@@ -501,6 +501,10 @@ pub struct ToolNetworkPolicy {
     /// `inbound allow=` (version 4): whether this tool's work may accept
     /// connections. `None` when undeclared, which means no.
     pub inbound: Option<bool>,
+    /// `system-certificate-check allow=` (version 4), as
+    /// [`NetworkPolicy::system_certificate_check`] for this tool's work.
+    /// `None` when undeclared, which means no.
+    pub system_certificate_check: Option<bool>,
 }
 
 impl ToolNetworkPolicy {
@@ -689,6 +693,11 @@ pub struct SyscallPolicy {
 pub struct NetworkPolicy {
     pub outbound: OutboundPolicy,
     pub inbound: InboundPolicy,
+    /// Whether the process may have macOS check certificates, although its
+    /// destinations are limited. macOS fetches what the URLs in a
+    /// certificate name, so this reaches web servers that no rule allows.
+    /// The other systems have no such service to open.
+    pub system_certificate_check: bool,
 }
 
 /// Separate listen/bind authorization from outbound client access.
@@ -1037,6 +1046,7 @@ pub fn default_policy() -> Policy {
         network: NetworkPolicy {
             outbound: OutboundPolicy::default(),
             inbound: InboundPolicy::default(),
+            system_certificate_check: false,
         },
         environment: EnvironmentPolicy::default(),
         logging: LoggingPolicy::default(),

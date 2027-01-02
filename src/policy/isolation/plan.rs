@@ -20,6 +20,9 @@ use super::{EffectiveRuntime, MAX_WORKERS, ScopedPath, WorkerMode};
 /// How a report spells the permission to start child processes.
 pub const CHILD_PROCESSES: &str = "start child processes";
 
+/// The grant that `system-certificate-check` gives.
+pub(crate) const CERTIFICATE_CHECKS: &str = "have macOS check certificates";
+
 /// One worker of one server.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkerId {
@@ -76,7 +79,15 @@ struct Authority {
     denied_hosts: Vec<String>,
     denied_cidrs: Vec<String>,
     inbound: bool,
+    system_certificate_check: bool,
     process: bool,
+}
+
+impl Authority {
+    /// Whether every destination is open, without exceptions.
+    fn reaches_everything(&self) -> bool {
+        self.open_egress && self.denied_hosts.is_empty() && self.denied_cidrs.is_empty()
+    }
 }
 
 /// An [`Authority`] reduced to what decides the grouping: redundant
@@ -185,14 +196,16 @@ pub fn validate_declarations(policy: &Policy) -> Result<(), PolicyError> {
         let scoped = policy.tools.iter().any(|t| {
             t.worker.is_some()
                 || t.fs.as_ref().is_some_and(|fs| !fs.scoped.is_empty())
-                || t.network
-                    .as_ref()
-                    .is_some_and(|n| !n.scoped.is_empty() || n.inbound.is_some())
+                || t.network.as_ref().is_some_and(|n| {
+                    !n.scoped.is_empty()
+                        || n.inbound.is_some()
+                        || n.system_certificate_check.is_some()
+                })
         });
         if scoped || !policy.isolation.is_empty() || policy.runtime_process.is_some() {
             return Err(refusal(
-                "'runtime', 'workers', 'worker', 'argument' and a tool's 'inbound' require \
-                 'policy version=4'"
+                "'runtime', 'workers', 'worker', 'argument' and a tool's 'inbound' and \
+                 'system-certificate-check' require 'policy version=4'"
                     .into(),
             ));
         }
@@ -599,7 +612,8 @@ fn rule_covers(outer: &EgressRule, inner: &EgressRule, os: TargetOs) -> bool {
 /// limits destinations, although that includes its destination. The proxy
 /// reaches a private address only if a rule names it or its range, which `*`
 /// does not, and a port of this machine is opened only for the rule that names
-/// it.
+/// it. A `*` without a port or a `deny` beside it opens private addresses too;
+/// [`authority_covers`] looks at that first.
 fn opens_more_by_name(outer: &EgressRule, inner: &EgressRule) -> bool {
     let any = matches!(&outer.dest, EgressDest::Host(host) if host == "*");
     let private = || dest_cidr(&inner.dest).is_some_and(|c| host::cidr_touches_protected(&c));
@@ -623,6 +637,7 @@ fn authority(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Authority {
         denied_hosts: runtime.network.outbound.denied_hosts.clone(),
         denied_cidrs: runtime.network.outbound.denied_cidrs.clone(),
         inbound: runtime.network.inbound.allow_listen,
+        system_certificate_check: runtime.network.system_certificate_check,
         process: runtime.process,
     };
     for tool in tools {
@@ -634,6 +649,7 @@ fn authority(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Authority {
         }
         if let Some(network) = &tool.network {
             out.inbound |= network.inbound == Some(true);
+            out.system_certificate_check |= network.system_certificate_check == Some(true);
             push_new(&mut out.rules, network.process_allows());
             push_new(&mut out.denied_hosts, network.denied_hosts.iter().cloned());
             push_new(&mut out.denied_cidrs, network.denied_cidrs.iter().cloned());
@@ -650,6 +666,8 @@ fn authority(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Authority {
         // Socket paths stay: an open network does not include them.
         out.rules.retain(|r| matches!(r.dest, EgressDest::Unix(_)));
     }
+    // Nothing is left to get around, so macOS checks certificates anyway.
+    out.system_certificate_check &= !out.reaches_everything();
     crate::policy::sort_egress_rules(&mut out.rules);
     out
 }
@@ -701,6 +719,7 @@ fn process_policy(policy: &Policy, authority: &Authority) -> Policy {
         inbound: InboundPolicy {
             allow_listen: authority.inbound,
         },
+        system_certificate_check: authority.system_certificate_check,
     };
     out
 }
@@ -795,6 +814,9 @@ fn authority_key(authority: &Authority, os: TargetOs) -> AuthorityKey {
     if authority.inbound {
         key.insert("accept connections".into());
     }
+    if authority.system_certificate_check {
+        key.insert(CERTIFICATE_CHECKS.into());
+    }
     if authority.process {
         key.insert(CHILD_PROCESSES.into());
     }
@@ -848,14 +870,15 @@ fn authority_covers(outer: &Authority, inner: &Authority, os: TargetOs) -> bool 
         };
 
     let open = outer.open_egress.then(open_rule);
-    // Without a deny, macOS opens the network as a whole, and Windows all but
-    // this machine.
-    let whole = outer.denied_hosts.is_empty() && outer.denied_cidrs.is_empty();
+    // Without a deny, macOS opens the network as a whole, and the proxy on
+    // Windows all but this machine: private addresses are open on both, see
+    // `IpLayerEvaluator::with_private_addresses`.
+    let whole = outer.reaches_everything();
     let apart = |rule: &EgressRule| {
         matches!(rule.dest, EgressDest::Unix(_)) || (os == TargetOs::Windows && is_local_port(rule))
     };
     let reaches = |rule: &EgressRule| {
-        (outer.open_egress && whole && !apart(rule))
+        (whole && !apart(rule))
             || outer
                 .rules
                 .iter()
@@ -872,7 +895,8 @@ fn authority_covers(outer: &Authority, inner: &Authority, os: TargetOs) -> bool 
     let network = (outer.open_egress || !inner.open_egress)
         && inner.rules.iter().all(reaches)
         && !outer_denies.any(|d| inner_allows(&d))
-        && (outer.inbound || !inner.inbound);
+        && (outer.inbound || !inner.inbound)
+        && (outer.system_certificate_check || whole || !inner.system_certificate_check);
     files && network && (outer.process || !inner.process)
 }
 
@@ -1035,6 +1059,9 @@ fn origins(
     if runtime.network.inbound.allow_listen {
         add("accept connections".into(), "runtime".into());
     }
+    if runtime.network.system_certificate_check {
+        add(CERTIFICATE_CHECKS.into(), "runtime".into());
+    }
     if runtime.process {
         add(CHILD_PROCESSES.into(), "runtime".into());
     }
@@ -1076,6 +1103,9 @@ fn origins(
             }
             if network.inbound == Some(true) {
                 add("accept connections".into(), from.clone());
+            }
+            if network.system_certificate_check == Some(true) {
+                add(CERTIFICATE_CHECKS.into(), from.clone());
             }
         }
         if tool.process_exec_allowed {

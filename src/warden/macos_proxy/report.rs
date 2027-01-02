@@ -216,8 +216,11 @@ pub fn report_json(
         o.member(
             "limitations",
             nojson::array(|a| {
-                for l in LIMITATIONS {
-                    a.element(*l)?;
+                let certificates = policy.and_then(|policy| {
+                    crate::warden::macos_sandbox::certificate_check_limit(policy, true)
+                });
+                for l in LIMITATIONS.iter().copied().chain(certificates) {
+                    a.element(l)?;
                 }
                 Ok(())
             }),

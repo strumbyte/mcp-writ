@@ -221,6 +221,9 @@ pub fn merge_policy(layers: &[&PolicyLayer], version: u32) -> MergedToolPolicy {
             }
             result.network.merge_scoped(&net.scoped, replaces);
             result.network.inbound = net.inbound.or(result.network.inbound);
+            result.network.system_certificate_check = net
+                .system_certificate_check
+                .or(result.network.system_certificate_check);
             for host in &net.denied_hosts {
                 if !result.network.denied_hosts.contains(host) {
                     result.network.denied_hosts.push(host.clone());
@@ -407,6 +410,7 @@ mod tests {
                 allow_specified: !allowed.is_empty(),
                 scoped: Vec::new(),
                 inbound: None,
+                system_certificate_check: None,
             }),
             ..Default::default()
         }

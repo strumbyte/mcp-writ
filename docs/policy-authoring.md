@@ -268,7 +268,7 @@ established — `confused_deputy_protection`, `trajectory`, a
 non-default `logging level` or `fail_closed`, `sandbox allow_degraded`,
 `sandbox require_lifetime_boundary` dropped back off,
 `secret-overlay`, the `deny host="*"` outbound posture, an `inbound`
-listener grant, or the `environment` restriction — the loader prints a
+listener grant, a `system-certificate-check` grant, or the `environment` restriction — the loader prints a
 `Warning:` line naming the file whose declarations weakened it, so an
 included subtree cannot downgrade a posture silently.
 
@@ -495,7 +495,7 @@ The same order applies when whole documents compose. `extends` merges a base fil
 | `defaults.network` allow (`host=`/`cidr=`/rules) | **Replace** — any declared allow replaces the whole earlier allow side |
 | `defaults.network` deny | Union; deny precedence prunes covering allows |
 | `defaults.network` `nat64` | Replace when declared; an empty `nat64` node clears the inherited set, while omission leaves it unchanged |
-| `defaults.network` posture (`deny-all-others`), `inbound` | Set only when that property is declared |
+| `defaults.network` posture (`deny-all-others`), `inbound`, `system-certificate-check` (from version 3) | Set only when that property is declared |
 | `logging`, `sandbox`, `confused_deputy_protection`, `trajectory` | Set — the whole block is replaced when declared |
 | `transport` | Set when declared |
 | tool `deny` | Sticky — once a tool is denied it stays denied |
@@ -533,7 +533,7 @@ defaults {
 | `defaults.syscalls` `deny` | **New in v3** — the only way to remove a syscall an ancestor allowed; entries accumulate and are pruned from the allow side wherever the two merge, and the seccomp filter never grants a denied name |
 | `allow none=#true` | Under v3 it must pair with `replace=#true` on the same block — a bare `none` would union into the inherited grants instead of clearing them, so the load refuses it |
 | `defaults.network` `nat64` | Unchanged — a declared set replaces the inherited set, an empty declaration clears it, and omission inherits it |
-| `defaults.environment`, `defaults.network` posture/`inbound`, `secret-overlay`, `logging`, `sandbox`, `transport`, tool `side_effect`/`args_schema`/`input_responses`/`deputy`/`process`, tool `deny` | Unchanged — Set/sticky semantics as in the table above |
+| `defaults.environment`, `defaults.network` posture/`inbound`/`system-certificate-check`, `secret-overlay`, `logging`, `sandbox`, `transport`, tool `side_effect`/`args_schema`/`input_responses`/`deputy`/`process`, tool `deny` | Unchanged — Set/sticky semantics as in the table above |
 
 `replace=#false` or omitting the property keeps the additive behavior. The property is a v3 declaration: a v2 document that writes it is rejected, and a v3 document fed to a v1/v2-only binary is rejected by the version check — never silently read under v2 rules.
 
@@ -586,6 +586,7 @@ server "files" {
 | `argument="source"` on a tool's `allow`/`deny` | The rule applies to that argument only. An argument with its own `allow` uses no unnamed `allow` |
 | `argument=#false` on a tool's `allow` | The process needs it, no argument may name it |
 | tool `network { inbound allow=#true }`, `process { allow }` | Accepting connections and starting child processes, both refused unless declared |
+| `network { system-certificate-check allow=#true }` on a tool or in `runtime` | On macOS, lets programs have the system check certificates although their destinations are limited. Programs in Go and `pip` need it. It opens a way around the limit (see below). On other systems it changes no check, but tools with and without it can still get different workers |
 
 Without `process { allow }` in `runtime` or in a tool of the same worker, the server cannot start child processes. Threads work. Where they are allowed, child processes have the same limits as the server. Keep in mind:
 
@@ -644,6 +645,18 @@ How narrow the limit can be depends on the mechanism:
   - A program that connects without waiting, as Node.js does, sees a refused destination as a connection that is cut off at once. Others get "operation not permitted".
   - It carries only TCP, for `https://` and plain `http://` alike. UDP does not work, and an `allow` with `proto="udp"` or `proto="any"` is refused at launch.
   - The proxy looks up host names. The worker itself cannot: a program that looks one up gets an address from `198.18.0.0/15` that stands for the name in that program only. This works for programs that use the usual function of the system, `getaddrinfo`. Bun uses another one, so its `net.connect` fails for a name, while its `fetch()` follows the proxy settings.
+  - Programs that have macOS check certificates, such as those in Go, and `pip`, make no HTTPS connection, not even to an allowed host. Go reports `x509: OSStatus -26276`. Write `system-certificate-check allow=#true` in the `network` of the tool that needs it:
+
+    ```kdl
+    tool "fetch" {
+        network {
+            allow host="api.example.com" port=443
+            system-certificate-check allow=#true
+        }
+    }
+    ```
+
+    This opens a way around the proxy, so give it only to a server you trust. To verify a certificate, macOS fetches what the URLs in it name, from any web server, and it does so for any program that asks. A malicious server could send data out that way, hidden in a URL. Node.js, Python's `ssl`, `/usr/bin/curl` and git do not need it.
   - This machine can be reached only at a port that the policy names, as in `allow host="localhost" port=8080`, and then without the proxy. The port is open on all loopback addresses, so a `deny` for one of them or for `localhost` beside it is refused at launch.
   - Node.js sends a `fetch` of `http://[::1]:8080` to the proxy, which refuses it. Write `localhost` or `127.0.0.1` in the URL.
   - A private address (such as `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`) can be reached only if the policy names it or its range, as in `allow cidr="192.168.1.0/24"`. An `allow` for a host name or `*` does not open it, not even if the name leads there. Link-local addresses are never reached.

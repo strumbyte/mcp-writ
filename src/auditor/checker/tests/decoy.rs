@@ -16,6 +16,7 @@ fn decoy_policy() -> Policy {
         allow_specified: true,
         scoped: Vec::new(),
         inbound: None,
+        system_certificate_check: None,
     });
     let mut policy = Policy {
         tools: vec![read, fetch],
@@ -186,6 +187,7 @@ fn test_explicit_empty_allowlists_do_not_pass_on_empty_targets() {
         allow_specified: true,
         scoped: Vec::new(),
         inbound: None,
+        system_certificate_check: None,
     });
     let mut read = ToolPolicy::named("read_file", true);
     let mut fs_none = FsToolPolicy::new(Vec::new(), Vec::new());
@@ -350,6 +352,7 @@ fn test_qualified_egress_rules_gate_port_and_proto() {
         allow_specified: true,
         scoped: Vec::new(),
         inbound: None,
+        system_certificate_check: None,
     });
     policy.tools = vec![fetch];
 
@@ -401,6 +404,7 @@ fn test_qualified_egress_rules_gate_port_and_proto() {
         allow_specified: true,
         scoped: Vec::new(),
         inbound: None,
+        system_certificate_check: None,
     });
     let err = check_request(
         &tools_call(5, "fetch", r#"{"url":"https://dns.example:53/x"}"#),
@@ -431,6 +435,7 @@ fn test_input_responses_auto_denies_under_cidr_or_qualified_contract() {
         allow_specified: false,
         scoped: Vec::new(),
         inbound: None,
+        system_certificate_check: None,
     });
     policy.tools = vec![fetch];
     let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch_url","arguments":{"url":"https://api.example.com"},"inputResponses":{"e":{"action":"accept"}}}}"#;
@@ -457,6 +462,7 @@ fn test_input_responses_auto_denies_under_cidr_or_qualified_contract() {
         allow_specified: false,
         scoped: Vec::new(),
         inbound: None,
+        system_certificate_check: None,
     });
     let err = check_request(line, &policy).unwrap_err();
     assert!(

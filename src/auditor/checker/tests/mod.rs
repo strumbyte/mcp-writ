@@ -251,6 +251,7 @@ fn sub_policy_policy() -> Policy {
                     allow_specified: true,
                     scoped: Vec::new(),
                     inbound: None,
+                    system_certificate_check: None,
                 }),
                 input_responses: InputResponsesMode::Auto,
                 input_responses_specified: false,

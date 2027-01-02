@@ -487,6 +487,11 @@ fn network_and_process_permissions_separate_workers() {
             r#"network { allow host="api.example.com" port=443; inbound allow=#true }"#,
         ),
         (
+            "certificates",
+            https,
+            r#"network { allow host="api.example.com" port=443; system-certificate-check allow=#true }"#,
+        ),
+        (
             "port",
             https,
             r#"network { allow host="api.example.com" port=8443 }"#,
@@ -867,6 +872,8 @@ fn old_versions_do_not_accept_the_new_words() {
         "policy version=3\nserver \"s\" { tool \"a\" worker=\"w\" {} }\n",
         "policy version=3\nserver \"s\" { tool \"a\" { filesystem { allow \"/a\" argument=\"x\" } } }\n",
         "policy version=3\nserver \"s\" { tool \"a\" { network { inbound allow=#true } } }\n",
+        "policy version=3\nserver \"s\" { tool \"a\" { network { system-certificate-check allow=#true } } }\n",
+        "policy version=2\ndefaults { network { system-certificate-check allow=#true } }\n",
     ] {
         refused("old_words", text);
     }
@@ -1214,7 +1221,7 @@ server "s" {
     workers "split" control="a"
     runtime {
         filesystem { allow "/opt/**" mode="exec" }
-        network { allow host="boot.test" port=443; deny host="*" }
+        network { allow host="boot.test" port=443; deny host="*"; system-certificate-check allow=#false }
         process { allow }
     }
     tool "a" worker="w" {
@@ -1227,6 +1234,7 @@ server "s" {
             allow host="api.test" port=443 argument="url"
             deny host="10.0.0.1" argument="url"
             inbound allow=#true
+            system-certificate-check allow=#true
         }
     }
     tool "b" { network { allow host="*" } }
@@ -1349,6 +1357,115 @@ server "other" { tool "c" {} }
     }
 }
 
+/// The setting reaches the processes it is written for, and no others.
+#[test]
+fn a_certificate_check_goes_where_it_is_declared() {
+    const CHECK: &str = "system-certificate-check allow=#true";
+    let to = target(TargetOs::MacOs);
+    let workers = |label: &str, text: &str| -> Vec<(String, bool)> {
+        let (policy, _) = load(label, text, &to).unwrap();
+        // What a container or the approval of a policy gets to see.
+        let kdl = crate::policy::kdl_emit::to_kdl(&policy);
+        let (again, _) = load(&format!("{label}_2"), &kdl, &to).unwrap();
+        let of = |policy: &Policy| -> Vec<(String, bool)> {
+            launch::processes(policy, &to)
+                .unwrap()
+                .into_iter()
+                .map(|p| (p.tools.join("+"), p.policy.network.system_certificate_check))
+                .collect()
+        };
+        assert_eq!(of(&policy), of(&again), "{kdl}");
+        of(&policy)
+    };
+    let found = |expected: &[(&str, bool)]| -> Vec<(String, bool)> {
+        let owned = |(tools, check): &(&str, bool)| (tools.to_string(), *check);
+        expected.iter().map(owned).collect()
+    };
+    let net = |rules: &str| format!("network {{ allow host=\"a.test\" port=443; {rules} }}");
+    let server =
+        |body: &str| format!("server \"s\" {{ workers \"split\" control=\"a\"\n{body} }}\n");
+    let tools = |b: &str| format!("tool \"a\" {{ {} }}\ntool \"b\" {{ {} }}", net(""), net(b));
+
+    // One tool with it and one without never share a process.
+    let text = format!("policy version=4\n{}", server(&tools(CHECK)));
+    assert_eq!(
+        workers("check_tool", &text),
+        found(&[("a", false), ("b", true)])
+    );
+    // A program that starts with it has it for every tool, unless the
+    // server's own block says otherwise.
+    let all = format!("policy version=4\nruntime {{ network {{ {CHECK} }} }}\n");
+    let text = format!("{all}{}", server(&tools("")));
+    assert_eq!(workers("check_all", &text), found(&[("a+b", true)]));
+    let off = "runtime { network { system-certificate-check allow=#false } }\n";
+    let text = format!("{all}{}", server(&format!("{off}{}", tools(""))));
+    assert_eq!(workers("check_off", &text), found(&[("a+b", false)]));
+    let alone = "runtime { network replace=#true { allow host=\"b.test\" port=443 } }\n";
+    let text = format!("{all}{}", server(&format!("{alone}{}", tools(""))));
+    assert_eq!(workers("check_alone", &text), found(&[("a+b", false)]));
+    // Later layers move it only if they name it.
+    for (label, later, b) in [
+        ("check_when", "system-certificate-check allow=#false", false),
+        ("check_when_other", "allow host=\"c.test\" port=443", true),
+    ] {
+        let text = format!(
+            "policy version=4\n{}when environment=\"default\" {{ server \"s\" {{ tool \"b\" \
+             {{ network {{ {later} }} }} }} }}\n",
+            server(&tools(CHECK))
+        );
+        let found = workers(label, &text);
+        assert_eq!(
+            found.iter().any(|(_, check)| *check),
+            b,
+            "{label}: {found:?}"
+        );
+    }
+    // A process that reaches everything has certificates checked in any case:
+    // the setting neither sets it apart nor keeps it from covering another.
+    let open = "allow host=\"*\"";
+    for (label, a, b, expected) in [
+        (
+            "check_open",
+            open.to_string(),
+            format!("{open}; {CHECK}"),
+            &[("a+b", false)][..],
+        ),
+        (
+            "check_covered",
+            open.to_string(),
+            format!("allow host=\"a.test\" port=443; {CHECK}"),
+            &[("b", true), ("a", false)],
+        ),
+        (
+            "check_except",
+            format!("{open}; deny host=\"c.test\""),
+            format!("{open}; deny host=\"c.test\"; {CHECK}"),
+            &[("a", false), ("b", true)],
+        ),
+    ] {
+        let text = format!(
+            "policy version=4\nserver \"s\" {{ workers \"split\"\ntool \"a\" {{ network {{ {a} }} \
+             }}\ntool \"b\" {{ network {{ {b} }} }} }}\n"
+        );
+        assert_eq!(workers(label, &text), found(expected), "{label}");
+    }
+    // Version 3, which `macos-proxy-run` serves, has it in `defaults`.
+    let root = dir("check_layers");
+    let base = format!("policy version=3\ndefaults {{ network {{ {CHECK} }} }}\n");
+    std::fs::write(root.join("base.kdl"), base).unwrap();
+    for (rules, expected) in [
+        ("deny host=\"*\"", true),
+        ("system-certificate-check allow=#false", false),
+    ] {
+        let child = format!(
+            "extends \"base.kdl\"\npolicy version=3\ndefaults {{ network {{ {rules} }} }}\n"
+        );
+        std::fs::write(root.join("child.kdl"), child).unwrap();
+        let (policy, _) = load_file(&root.join("child.kdl"), &to).unwrap();
+        assert_eq!(policy.network.system_certificate_check, expected, "{rules}");
+    }
+}
+
 #[test]
 fn a_replacement_outlives_later_layers() {
     let root = dir("alone_layers");
@@ -1451,8 +1568,8 @@ fn openings_of_a_server_or_a_tool_are_a_weaker_posture() {
     let base = "policy version=4\nserver \"s\" { workers \"shared\"\n tool \"t\" {} }\n";
     let open = r#"
 server "s" {
-    runtime { network { allow host="*"; inbound allow=#true }; process { allow } }
-    tool "t" { network { inbound allow=#true }; process { allow } }
+    runtime { network { allow host="*"; inbound allow=#true; system-certificate-check allow=#true }; process { allow } }
+    tool "t" { network { inbound allow=#true; system-certificate-check allow=#true }; process { allow } }
 }
 runtime { process { allow } }
 "#;
@@ -1470,9 +1587,11 @@ runtime { process { allow } }
         [
             "lets every worker of server 's' accept connections",
             "lets every worker of server 's' connect to any destination",
+            "lets every worker of server 's' have macOS check certificates",
             "lets every worker of server 's' start child processes",
             "lets every worker start child processes",
             "lets tool 't' accept connections",
+            "lets tool 't' have macOS check certificates",
             "lets tool 't' start child processes",
         ]
     );
@@ -1625,6 +1744,22 @@ fn a_limit_that_would_be_ignored_is_refused() {
             &two(&format!("runtime {{ {block} }}"), "", ""),
         );
         assert!(err.contains("unexpected"), "{inbound}: {err}");
+    }
+    for (check, reason) in [
+        ("system-certificate-check", "must have allow="),
+        ("system-certificate-check allow=\"yes\"", "must have allow="),
+        ("system-certificate-check allow=#true port=1", "unexpected"),
+        (
+            "system-certificate-check allow=#true; system-certificate-check allow=#false",
+            "duplicate",
+        ),
+    ] {
+        let block = format!("network {{ {check} }}");
+        let err = refused("check_tool", &two("", &block, &block));
+        assert!(err.contains(reason), "{check}: {err}");
+        let runtime = format!("runtime {{ {block} }}");
+        let err = refused("check_run", &two(&runtime, "", ""));
+        assert!(err.contains(reason), "{check}: {err}");
     }
     for allowed in ["{ allow }", "{ deny-all #true }", "deny-all=#true"] {
         let block = format!("process {allowed}");
