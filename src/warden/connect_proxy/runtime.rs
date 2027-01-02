@@ -389,7 +389,10 @@ mod tests {
                 }
             });
         }
-        let dir = crate::testutil::real_tempdir().unwrap();
+        let Some(dir) = crate::testutil::restricted_tempdir() else {
+            crate::testutil::skip_unless_required("no write-restricted root for audit fixture");
+            return;
+        };
         let path = dir.path().join("audit.jsonl");
         let audit = AuditLogger::to_file(&path).unwrap();
         let (first, mut b) =
@@ -513,10 +516,11 @@ mod tests {
         let here = answering(Ipv4Addr::LOCALHOST.into()).await;
         let there = answering(ip).await;
         let audit = AuditLogger::to_tracing();
-        let all = Policy {
+        let mut all = Policy {
             version: 4,
             ..Policy::default()
         };
+        all.network.outbound.deny_all_others = false;
         let mut all_but_one = all.clone();
         let outbound = &mut all_but_one.network.outbound;
         outbound.denied_hosts.push("192.0.2.1".into());
@@ -531,7 +535,6 @@ mod tests {
             (&all, Way::Outward, "403"),
             (&all_but_one, Way::Everywhere, "403"),
         ] {
-            assert!(!policy.network.outbound.deny_all_others);
             let listeners = vec![listen_here().unwrap()];
             let (proxy, _runtime) = start(policy, ctx(&audit, "b"), listeners, way).unwrap();
             assert_eq!(connect_to(&proxy, &there.to_string()).await, expected);

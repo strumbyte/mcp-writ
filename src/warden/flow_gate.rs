@@ -306,8 +306,11 @@ mod tests {
     /// reports Ok — the caller's side effect can only then proceed.
     #[tokio::test]
     async fn authorize_commits_the_record() {
-        let dir = crate::testutil::real_tempdir().unwrap().keep();
-        let path = dir.join("audit.jsonl");
+        let Some(dir) = crate::testutil::restricted_tempdir() else {
+            crate::testutil::skip_unless_required("no write-restricted root for audit fixture");
+            return;
+        };
+        let path = dir.path().join("audit.jsonl");
         let gate = test_gate(AuditLogger::to_file(&path).unwrap());
 
         gate.authorize(EgressProto::Tcp, dest(), 443, "allow-cidr", None)
@@ -321,15 +324,17 @@ mod tests {
             "authorize record must persist, got: {body}"
         );
         assert!(body.contains("stage=authorize"), "got: {body}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A dead/saturated sink refuses the authorization — the caller
     /// must not perform the side effect (backend spawn, connect).
     #[tokio::test]
     async fn authorize_refuses_after_sink_death() {
-        let dir = crate::testutil::real_tempdir().unwrap().keep();
-        let path = dir.join("audit.jsonl");
+        let Some(dir) = crate::testutil::restricted_tempdir() else {
+            crate::testutil::skip_unless_required("no write-restricted root for audit fixture");
+            return;
+        };
+        let path = dir.path().join("audit.jsonl");
         let gate = test_gate(AuditLogger::to_file(&path).unwrap());
         let _ = gate.logger.shutdown().await;
 
@@ -342,15 +347,17 @@ mod tests {
             "expected AuditUnavailable, got: {err:?}"
         );
         assert!(gate.logger.is_failed());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Same contract on the UDP path — admission is ordered rather than
     /// committed, but a dead sink still refuses.
     #[tokio::test]
     async fn authorize_udp_refuses_after_sink_death() {
-        let dir = crate::testutil::real_tempdir().unwrap().keep();
-        let path = dir.join("audit.jsonl");
+        let Some(dir) = crate::testutil::restricted_tempdir() else {
+            crate::testutil::skip_unless_required("no write-restricted root for audit fixture");
+            return;
+        };
+        let path = dir.path().join("audit.jsonl");
         let gate = test_gate(AuditLogger::to_file(&path).unwrap());
         let _ = gate.logger.shutdown().await;
 
@@ -359,6 +366,5 @@ mod tests {
                 .await
                 .is_err()
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -353,16 +353,18 @@ fn what_every_container_may_use_cannot_belong_to_one() {
         assert!(!refused(&write, &write), "{sddl}");
     }
 
-    // Open to whoever may use the network.
+    // Open to whoever may use the network without the CONNECT proxy, which
+    // takes that permission away.
     let sid = capability_sid_string("internetClient").unwrap();
     crate::testutil::set_dacl_from_sddl(&file, &format!("D:P(A;;FA;;;OW)(A;;FR;;;{sid})"));
-    for online in [false, true] {
+    for (online, listens) in [(false, false), (true, false), (true, true)] {
         let [read, none] = [&read, &none].map(|policy| {
             let mut policy = policy.clone();
             policy.network.outbound.deny_all_others = !online;
+            policy.network.inbound.allow_listen = listens;
             policy
         });
-        assert_eq!(refused(&read, &none), online);
+        assert_eq!(refused(&read, &none), listens, "{online} {listens}");
     }
 }
 

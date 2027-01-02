@@ -3132,18 +3132,18 @@ fn a_version_4_draft_lets_a_launcher_start_the_server() {
 #[test]
 fn a_version_4_draft_runs_programs_only_from_where_they_are_installed() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    // Spelled as the draft spells it on this system.
+    let at = |path: &str| dir.path().join(path.split('/').collect::<PathBuf>());
     for folder in ["node/bin", "app/node_modules", "app/dist"] {
-        std::fs::create_dir_all(root.join(folder)).unwrap();
+        std::fs::create_dir_all(at(folder)).unwrap();
     }
     for file in ["node/bin/node", "app/dist/index.js", "app/package.json"] {
-        std::fs::write(root.join(file), "{}").unwrap();
+        std::fs::write(at(file), "{}").unwrap();
     }
-    let workload =
-        node_launch_workload(&root.join("node/bin/node"), &root.join("app/dist/index.js"));
+    let workload = node_launch_workload(&at("node/bin/node"), &at("app/dist/index.js"));
     let kdl = isolated_draft(&[(Permission::FileRead, "a")], &[], &workload);
     let mode_of = |folder: &str| {
-        let path = escape_kdl_string(&root.join(folder).to_string_lossy());
+        let path = escape_kdl_string(&at(folder).to_string_lossy());
         let start = format!("allow \"{path}\" mode=");
         let line = kdl.lines().find_map(|l| l.trim().strip_prefix(&start));
         line.map(str::to_string)

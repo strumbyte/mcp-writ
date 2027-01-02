@@ -853,13 +853,12 @@ pub(in crate::warden) fn unrecorded_grants_limitation(reason: &str) -> String {
 /// allows.
 const CONNECT_PROXY_LIMITS: &str = "the allowed destinations are reached through a proxy of \
      mcp-writ, named in HTTPS_PROXY and ALL_PROXY, and only with TCP: a program that does not \
-     use these variables, and UDP, do not get out. Host names are not resolved inside the \
-     sandbox. Loopback, link-local and multicast addresses are refused, except for the ports of \
-     this machine that the policy names. A private address is refused unless a rule names it or \
-     its range; a host name or '*' does not, and beside an 'allow host=\"*\"' for every port no \
+     use these variables, UDP, and WebDAV paths (\\\\host@port\\share) do not get out. Host \
+     names are not resolved inside the sandbox. Loopback, link-local and multicast addresses \
+     are refused, except for the ports of this machine that the policy names. A private address \
+     is refused unless a rule names it or its range; a host name or '*' does not, and beside an 'allow host=\"*\"' for every port no \
      rule does. Without a 'deny', 'allow host=\"*\"' for every port opens private addresses too, \
-     but no port of this machine. That WebDAV paths (\\\\host@port\\share) do not get out either \
-     is not confirmed.";
+     but no port of this machine.";
 
 pub(crate) fn os_limitations(
     policy: &Policy,

@@ -39,6 +39,8 @@
 //!   proxy        the address and port of that proxy (macOS, Windows)
 //!   datagram     send a byte over UDP to this address and port (macOS,
 //!                Windows), and wait for an answer (Linux)
+//!   exchange     ask the name server at this address and port over UDP, and
+//!                wait for its answer (Windows)
 //!   lookup       look up this name, which has a port too (Linux, Windows)
 //!   query        the same by asking the name servers themselves (Windows)
 //!   pid          the ID of this process
@@ -136,6 +138,8 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
         #[cfg(any(target_os = "linux", windows))]
         "datagram" => said(datagram(value)),
         #[cfg(windows)]
+        "exchange" => said(exchange(value)),
+        #[cfg(windows)]
         "query" => query(value),
         #[cfg(any(target_os = "linux", windows))]
         "lookup" => said(std::net::ToSocketAddrs::to_socket_addrs(value)),
@@ -156,6 +160,18 @@ fn datagram(address: &str) -> std::io::Result<usize> {
 #[cfg(windows)]
 fn datagram(address: &str) -> std::io::Result<usize> {
     std::net::UdpSocket::bind("0.0.0.0:0")?.send_to(b"x", address)
+}
+
+/// Any answer will do: it shows that datagrams went out and came back.
+#[cfg(windows)]
+fn exchange(address: &str) -> std::io::Result<usize> {
+    // One question, for an address of example.com.
+    const QUESTION: &[u8] =
+        b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    socket.set_read_timeout(Some(LIMIT))?;
+    socket.send_to(QUESTION, address)?;
+    socket.recv(&mut [0; 512])
 }
 
 #[cfg(windows)]

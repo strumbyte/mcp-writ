@@ -202,7 +202,8 @@ try {
         (Join-Path $wiRepo 'scripts\validate-windows-isolation.ps1')
     ) + @(Get-ChildItem -LiteralPath (Join-Path $wiRepo 'tests\fixtures\windows_isolation') -File -Filter '*.rs') +
         @(Get-ChildItem -LiteralPath (Join-Path $wiRepo 'tests\fixtures\windows_isolation\golden') -File -Filter '*.json') |
-        Get-FileHash -Algorithm SHA256 | Select-Object Path, Hash
+        ForEach-Object { Get-FileHash -LiteralPath $(if ($_ -is [string]) { $_ } else { $_.FullName }) -Algorithm SHA256 } |
+        Select-Object Path, Hash
 
     # AppContainer profile baseline — record mappings before the run so a
     # leaked mcp-writ-pr30-* profile is detected, never silently cleaned.

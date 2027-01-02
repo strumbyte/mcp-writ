@@ -1796,6 +1796,97 @@ fn no_process_gets_names_looked_up() {
     assert!(end.success, "{}", end.stderr);
 }
 
+/// The proxy carries only TCP, and nothing else lets a process out: a server
+/// outside this computer gets no datagram of it, or its answer does not arrive.
+/// The process that may reach everything and accept connections has no proxy.
+#[cfg(windows)]
+#[test]
+fn no_process_behind_a_proxy_exchanges_datagrams() {
+    let setup = Setup::new(
+        r#"workers "split" control="a"
+    tool "a" {}
+    tool "b" { network { allow host="*" argument=#false } }
+    tool "c" { network { allow host="*" argument=#false; inbound allow=#true } }"#,
+    );
+    if setup.mechanisms_of(&["appcontainer"]).is_empty() {
+        return;
+    }
+    // Public name servers.
+    let servers = ["1.1.1.1:53", "8.8.8.8:53"];
+    let answers = |server: &&str| setup.say_outside(&format!("exchange {server}")) == "ok";
+    let Some(server) = servers.into_iter().find(answers) else {
+        return common::skip_e2e_test("no name server outside answers over UDP");
+    };
+    let mut session = setup.start("appcontainer", &[]);
+    session.handshake().unwrap();
+    for (tool, out) in [("a", false), ("b", false), ("c", true)] {
+        let ask = dial(server).replace("dial", "exchange");
+        let (_, said) = session.call(tool, &ask);
+        record(&format!("exchange from {tool}: {said}"));
+        assert_eq!(said == "ok", out, "{tool} {server}: {said}");
+    }
+    let end = session.finish();
+    assert!(end.success, "{}", end.stderr);
+}
+
+/// Windows asks a web server for the files below `\\host@port\`, and does so
+/// outside of the process that opens one. It asks for no process without
+/// network capabilities.
+///
+/// For a minute it does not ask again where it found no such folder, whoever
+/// opens one. So each process has a server of its own and is the first to try
+/// it, and a program outside then shows that this server would be asked.
+#[cfg(windows)]
+#[test]
+fn no_process_has_windows_ask_a_web_server_for_a_file() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let setup = Setup::new(
+        r#"workers "split" control="a"
+    tool "a" {}
+    tool "b" { network { allow host="*" argument=#false } }"#,
+    );
+    if setup.mechanisms_of(&["appcontainer"]).is_empty() {
+        return;
+    }
+    let web_server = || {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let came = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = came.clone();
+        std::thread::spawn(move || {
+            for stream in server.incoming().map_while(Result::ok) {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = (&stream).write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        (format!(r"\\127.0.0.1@{port}\DavWWWRoot\file"), came)
+    };
+    let (file, came) = web_server();
+    setup.say_outside(&format!("open {file}"));
+    if came.load(Ordering::SeqCst) == 0 {
+        // Not `skip_e2e_test`: the WebClient service is missing on a server
+        // and, elsewhere, runs only after something has asked for it.
+        return record("SKIP: no WebClient service runs, so nothing would ask");
+    }
+    let mut session = setup.start("appcontainer", &[]);
+    session.handshake().unwrap();
+    for tool in ["a", "b"] {
+        let (file, came) = web_server();
+        let (_, said) = session.call(tool, &on_path("open", Path::new(&file)));
+        let asked = came.load(Ordering::SeqCst);
+        setup.say_outside(&format!("open {file}"));
+        let then = came.load(Ordering::SeqCst);
+        record(&format!(
+            "a file of a web server in {tool}: {said}, asked {asked}, then outside {then}"
+        ));
+        assert_ne!(said, "ok", "{tool}");
+        assert_eq!(asked, 0, "{tool}: {said}");
+        assert_ne!(then, 0, "{tool}: nobody would have been asked: {said}");
+    }
+    let end = session.finish();
+    assert!(end.success, "{}", end.stderr);
+}
+
 /// What is allowed also carries data. The peers are outside this computer,
 /// whose own addresses a container cannot reach, and send something first.
 #[cfg(windows)]
