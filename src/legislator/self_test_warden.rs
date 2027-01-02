@@ -421,6 +421,8 @@ fn runtime_syscalls() -> &'static [&'static str] {
         "rt_sigprocmask",
         "rt_sigreturn",
         "sigaltstack",
+        // The kernel resumes an interrupted wait with this one.
+        "restart_syscall",
         // Event loop (libuv / asyncio): eventfd2, the timerfd family,
         // and socketpair are required — libuv's uv_loop_init asserts on
         // eventfd2, asyncio's self-pipe wakeup is a socketpair().

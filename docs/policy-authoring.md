@@ -237,6 +237,28 @@ AppContainer grants instead) and comments listing the read paths a host
 must add. Runtime policies are meant to be shared as-is; server policies
 pin the tool surface; host policies supply the paths.
 
+These servers and `fetch` also have an example for `policy version=4` in
+`examples/policies/v4/`. There the tools that write run in another process
+than those that only read, so a tool cannot use what only another one may.
+Version 4 policies cannot extend older ones, which is why these files stand
+apart. Each shows at its top the host policy to write:
+
+```kdl
+policy version=4
+extends "examples/policies/v4/filesystem.kdl"
+runtime {
+    filesystem {
+        allow "/usr/lib/node" mode="exec"          // resolved node prefix
+        allow "/srv/mcp/node_modules" mode="exec"  // server package tree
+    }
+}
+server "filesystem" {
+    server-defaults { filesystem { allow "/srv/data/**" } }
+    tool "read_text_file"
+    tool "write_file" { filesystem { allow "/srv/data/**" mode="write" } }
+}
+```
+
 Merging is field by field: `extends` lays the child's document over the
 parent's effective policy, `include` lays the included file's whole
 subtree over it (values its ancestors and matching `when` blocks set
@@ -707,7 +729,7 @@ defaults {
     syscalls {
         allow "read" "write" "openat" "close" "fstat" "newfstatat"
         allow "mmap" "munmap" "mprotect" "brk" "pread64" "lseek"
-        allow "rt_sigaction" "rt_sigprocmask" "rt_sigreturn" "futex"
+        allow "rt_sigaction" "rt_sigprocmask" "rt_sigreturn" "futex" "restart_syscall"
         allow "set_tid_address" "set_robust_list" "rseq" "arch_prctl"
         allow "getrandom" "prlimit64" "execve" "exit" "exit_group"
     }

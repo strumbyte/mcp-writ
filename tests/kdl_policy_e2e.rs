@@ -2039,6 +2039,91 @@ fn test_policy_resolve_confines_external_schema_by_default() {
 // Example policies: tool-network deny coverage
 // ═══════════════════════════════════════════════════════════════════
 
+/// The policies in `examples/policies/v4/` describe the same servers as the
+/// older ones, and the host policy that each shows in its comments loads and
+/// separates the tools as the comments say.
+#[test]
+fn version_4_example_policies_match_the_older_ones_and_work_as_shown() {
+    use mcp_writ::execution::{ExecutionTarget, TargetArch, TargetOs};
+    use mcp_writ::policy::isolation::plan::plan_policy;
+
+    let target = ExecutionTarget {
+        host_os: TargetOs::Linux,
+        substrate_os: TargetOs::Linux,
+        workload_os: TargetOs::Linux,
+        workload_arch: TargetArch::X86_64,
+        ..ExecutionTarget::native()
+    };
+    let load = |path: &Path| {
+        mcp_writ::policy::kdl_loader::load_kdl_policy_for_target(path, "", &target)
+            .unwrap_or_else(|e| panic!("{} must load: {e}", path.display()))
+    };
+    let old = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/policies");
+    let new = old.join("v4");
+    for name in ["runtime/node.kdl", "runtime/python.kdl"] {
+        let (old, new) = (load(&old.join(name)), load(&new.join(name)));
+        assert_eq!(old.syscalls.allowed, new.syscalls.allowed, "{name}");
+        // Without it a timed wait that a signal interrupts ends the server.
+        let resumes = |name: &String| name == "restart_syscall";
+        assert!(new.syscalls.allowed.iter().any(resumes), "{name}");
+    }
+    let names = |dir: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".kdl"))
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&old), names(&new));
+
+    let dir = make_test_dir("version_4_examples");
+    for (name, processes) in [
+        // The tools that the shown policy does not list have no data, and a
+        // process without any.
+        ("filesystem.kdl", 3),
+        ("memory.kdl", 3),
+        ("git.kdl", 3),
+        ("fetch.kdl", 1),
+        ("time.kdl", 1),
+    ] {
+        let example = new.join(name);
+        let (old, policy) = (load(&old.join(name)), load(&example));
+        assert_eq!(policy.version, 4, "{name}");
+        assert_eq!(old.tools_list_hashes, policy.tools_list_hashes, "{name}");
+        let tools = |policy: &mcp_writ::policy::Policy| {
+            let tools = policy.tools.iter();
+            let mut tools: Vec<_> = tools
+                .map(|t| (t.name.clone(), t.allowed, t.side_effect.clone()))
+                .collect();
+            tools.sort();
+            tools
+        };
+        assert_eq!(tools(&old), tools(&policy), "{name}");
+        for tool in &policy.tools {
+            assert!(!tool.fs_explicit && !tool.network_explicit, "{name}");
+        }
+
+        let text = std::fs::read_to_string(&example).unwrap();
+        let shown: Vec<&str> = text
+            .lines()
+            .skip_while(|line| *line != "//   policy version=4")
+            .take_while(|line| line.starts_with("//   "))
+            .map(|line| &line[5..])
+            .collect();
+        let repo = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+        let shown = shown.join("\n").replace("<repo>", &repo);
+        assert!(shown.contains("extends"), "{name}: {shown}");
+        let host = dir.path().join(name);
+        std::fs::write(&host, &shown).unwrap();
+        let policy = load(&host).bind_to_server(None).unwrap();
+        let plan = plan_policy(&policy, &target).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let workers: Vec<_> = plan.workers.iter().map(|w| &w.tools).collect();
+        assert_eq!(workers.len(), processes, "{name}: {workers:?}");
+    }
+}
+
 /// Every `examples/policies/*.kdl` must load, and no tool-level `network`
 /// block may declare an allow side its `deny` rules leave unreachable:
 /// at tool level `host="*"`/`cidr` is an ordinary rule evaluated before

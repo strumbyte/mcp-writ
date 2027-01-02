@@ -61,6 +61,9 @@ defaults {
         // Threads, signals, futex
         allow "clone" "clone3" "futex" "set_tid_address" "set_robust_list" "rseq"
         allow "rt_sigaction" "rt_sigprocmask" "rt_sigreturn" "sigaltstack"
+        // The kernel resumes an interrupted wait with this one, so no program
+        // asks for it, and a runtime aborts when such a wait is refused.
+        allow "restart_syscall"
         // Event loop (libuv). io_uring is deliberately not in the shared
         // default: work submitted through a ring executes without
         // re-entering this seccomp filter — allow it per host only when the

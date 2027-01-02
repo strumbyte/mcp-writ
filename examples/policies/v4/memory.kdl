@@ -1,0 +1,58 @@
+// Example policy for @modelcontextprotocol/server-memory 1.0.0, for
+// `policy version=4`: the tools that change the memory run in another process
+// than those that only read it.
+//
+// The server keeps its data in the file that MEMORY_FILE_PATH names, which no
+// argument of a call does. `argument=#false` allows a path to the process of a
+// tool without letting a call name it. Extend this file, and list every tool
+// that you use:
+//
+//   policy version=4
+//   extends "<repo>/examples/policies/v4/memory.kdl"
+//   runtime {
+//       filesystem {
+//           allow "/path/to/node/prefix" mode="exec"
+//           allow "/srv/mcp/node_modules" mode="exec"
+//           // …and the system's own, see runtime/node.kdl
+//       }
+//   }
+//   server "memory" {
+//       server-defaults {
+//           filesystem { allow "/srv/memory" argument=#false }
+//       }
+//       tool "read_graph"
+//       tool "search_nodes"
+//       tool "create_entities" {
+//           filesystem { allow "/srv/memory" mode="write" argument=#false }
+//       }
+//   }
+//
+// The tools share the file, not the process: the server reads it anew for
+// every call.
+extends "runtime/node.kdl"
+policy version=4
+
+defaults {
+    environment {
+        // Without it the server uses a file in its package folder.
+        allow "MEMORY_FILE_PATH"
+    }
+}
+
+server "memory" {
+    // Pinned against @modelcontextprotocol/server-memory 1.0.0
+    // (negotiated MCP 2025-11-25, 9 tools, mcp-guard-tools-list-v4).
+    tools-list-hash "sha256:75e8f7889cc05510689e9fe237983e2ae9490155eb38aab8a99b5396a047b1f8"
+
+    workers "split"
+
+    tool "create_entities" side_effect="write"
+    tool "create_relations" side_effect="write"
+    tool "add_observations" side_effect="write"
+    tool "delete_entities" side_effect="write"
+    tool "delete_observations" side_effect="write"
+    tool "delete_relations" side_effect="write"
+    tool "read_graph" side_effect="read_only"
+    tool "search_nodes" side_effect="read_only"
+    tool "open_nodes" side_effect="read_only"
+}

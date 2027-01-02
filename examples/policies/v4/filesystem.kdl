@@ -1,0 +1,58 @@
+// Example policy for @modelcontextprotocol/server-filesystem 1.0.0, for
+// `policy version=4`: the tools that write run in another process than those
+// that only read.
+//
+// It pins the reviewed tools (tools-list-hash) and contains no host paths.
+// Until a policy extends it and allows paths, every call that names one is
+// refused. List the tools you use under a `server-defaults`, which applies to
+// the tools listed in the same file:
+//
+//   policy version=4
+//   extends "<repo>/examples/policies/v4/filesystem.kdl"
+//   runtime {
+//       filesystem {
+//           allow "/path/to/node/prefix" mode="exec"
+//           allow "/srv/mcp/node_modules" mode="exec"
+//           // …and the system's own, see runtime/node.kdl
+//       }
+//   }
+//   server "filesystem" {
+//       server-defaults { filesystem { allow "/srv/data/**" } }
+//       tool "read_text_file"
+//       tool "list_directory"
+//       // No call to this one names a path, so none may be required. The
+//       // server looks at its folders when it starts.
+//       tool "list_allowed_directories" {
+//           filesystem replace=#true { allow "/srv/data/**" argument=#false }
+//       }
+//       tool "write_file" { filesystem { allow "/srv/data/**" mode="write" } }
+//   }
+//
+// Here `write_file` can write, and the process of the other three cannot, even
+// if the server tried to. Deny the tools you do not use (`deny=#true`): each
+// one left without paths is still listed, and gets a process without data.
+extends "runtime/node.kdl"
+policy version=4
+
+server "filesystem" {
+    // Pinned against @modelcontextprotocol/server-filesystem 1.0.0
+    // (negotiated MCP 2025-11-25, 14 tools, mcp-guard-tools-list-v4).
+    tools-list-hash "sha256:356bc86bb96625f3c4cd1dc9405ed09425d441ea884972148bec3dd1808cfea2"
+
+    workers "split"
+
+    tool "read_file" side_effect="read_only"
+    tool "read_text_file" side_effect="read_only"
+    tool "read_multiple_files" side_effect="read_only"
+    tool "read_media_file" side_effect="read_only"
+    tool "list_directory" side_effect="read_only"
+    tool "list_directory_with_sizes" side_effect="read_only"
+    tool "directory_tree" side_effect="read_only"
+    tool "search_files" side_effect="read_only"
+    tool "get_file_info" side_effect="read_only"
+    tool "list_allowed_directories" side_effect="read_only"
+    tool "write_file" side_effect="write"
+    tool "edit_file" side_effect="write"
+    tool "create_directory" side_effect="write"
+    tool "move_file" side_effect="write"
+}
