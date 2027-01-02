@@ -43,9 +43,25 @@ const DENIALS_PER_SECOND: u32 = 32;
 /// How long the record of a refused call may hold up the end.
 const LAST_RECORD: Duration = Duration::from_secs(1);
 
-/// The name servers a socket asked. Each has its own place, so that an answer
-/// shows which of them was asked.
-type Asked = [Option<Place>; SERVERS];
+/// Open sockets passed over at most to find one that can be forgotten.
+const PASSED_OVER: usize = 16;
+
+/// A socket that asked name servers.
+#[derive(Clone, Copy)]
+pub(super) struct Asking {
+    /// Each server has its own place, so that an answer shows which of them
+    /// was asked.
+    servers: [Option<Place>; SERVERS],
+    /// The process and its descriptor.
+    at: (u32, u64),
+}
+
+impl Asking {
+    /// Whether the process still has the socket `cookie` there.
+    fn is_open(&self, cookie: u64) -> bool {
+        Socket::pin(self.at).is_ok_and(|socket| socket.cookie == cookie)
+    }
+}
 
 /// What all threads of one supervisor share.
 pub(super) struct Supervisor {
@@ -59,7 +75,7 @@ pub(super) struct Supervisor {
     pub(super) grants: Arc<DynamicAllowList>,
     pub(super) names: Option<NameServer>,
     pub(super) pool: Arc<Pool>,
-    pub(super) redirected: Mutex<Recent<u64, Asked>>,
+    pub(super) redirected: Mutex<Recent<u64, Asking>>,
     pub(super) flows: Mutex<Flows>,
     pub(super) stats: Counters,
 }
@@ -108,6 +124,27 @@ impl<K, V> Default for Recent<K, V> {
 }
 
 impl<K: std::hash::Hash + Eq + Copy, V> Recent<K, V> {
+    /// Makes room for one more, if it can without an entry to `keep`.
+    fn make_room(&mut self, keep: impl Fn(&K, &V) -> bool) {
+        if self.order.len() < REMEMBERED {
+            return;
+        }
+        for _ in 0..PASSED_OVER {
+            let Some(oldest) = self.order.pop_front() else {
+                return;
+            };
+            if !self
+                .map
+                .get(&oldest)
+                .is_some_and(|value| keep(&oldest, value))
+            {
+                self.map.remove(&oldest);
+                return;
+            }
+            self.order.push_back(oldest);
+        }
+    }
+
     /// Returns what was there.
     fn insert(&mut self, key: K, value: V) -> Option<V> {
         let before = self.map.insert(key, value);
@@ -198,16 +235,22 @@ impl Supervisor {
     /// Where the question of a socket to the server `to` goes.
     fn redirect(&self, names: &NameServer, socket: &Socket, to: &Place) -> SocketAddr {
         let mut redirected = lock(&self.redirected);
-        let mut asked = redirected
-            .map
-            .get(&socket.cookie)
-            .copied()
-            .unwrap_or_default();
-        let known = asked.iter().position(|server| *server == Some(*to));
-        let free = || asked.iter().position(Option::is_none);
+        let before = redirected.map.get(&socket.cookie).copied();
+        let mut asked = before.unwrap_or_else(|| {
+            redirected.make_room(|cookie, asking| asking.is_open(*cookie));
+            let (tid, fd) = socket.at;
+            Asking {
+                servers: [None; SERVERS],
+                // The thread may end before the process does.
+                at: (remote::leader(tid).unwrap_or(tid), fd),
+            }
+        });
+        let servers = &mut asked.servers;
+        let known = servers.iter().position(|server| *server == Some(*to));
+        let free = || servers.iter().position(Option::is_none);
         // C libraries use up to three.
         let at = known.or_else(free).unwrap_or(SERVERS - 1);
-        asked[at] = Some(*to);
+        servers[at] = Some(*to);
         redirected.insert(socket.cookie, asked);
         names.udp[at]
     }
@@ -374,9 +417,9 @@ impl Call {
     }
 
     fn socket(&self) -> Result<Socket, i32> {
-        let fd = remote::pin(self.pid, self.args[0])?;
+        let socket = Socket::pin((self.pid, self.args[0]));
         self.check()?;
-        Socket::of(fd)
+        socket
     }
 
     fn wait(&self, fd: RawFd, events: i16, until: Option<Instant>) -> Waited {
@@ -653,11 +696,14 @@ impl Call {
         let Ok(socket) = self.socket() else {
             return self.proceed();
         };
-        let asked = lock(&self.own.redirected).map.get(&socket.cookie).copied();
-        let (Some(asked), false) = (asked, flags & libc::MSG_ERRQUEUE != 0) else {
+        // One that waits already when its socket asks for the first time shows
+        // the address of the name server here. To prevent that, each receive
+        // of any socket would have to wait here, where no signal ends it.
+        let asked = lock(&self.own.redirected).map.contains_key(&socket.cookie);
+        if !asked || flags & libc::MSG_ERRQUEUE != 0 {
             return self.proceed();
-        };
-        let incoming = match self.incoming(socket, asked, flags) {
+        }
+        let incoming = match self.incoming(socket, flags) {
             Ok(incoming) => incoming,
             Err(errno) => return self.answer(Err(errno)),
         };
@@ -682,7 +728,7 @@ impl Call {
         });
     }
 
-    fn incoming(&self, socket: Socket, asked: Asked, flags: i32) -> Result<Incoming, i32> {
+    fn incoming(&self, socket: Socket, flags: i32) -> Result<Incoming, i32> {
         let slots = match self.nr {
             libc::SYS_recvfrom => {
                 let mut room = [0u8; 4];
@@ -706,7 +752,6 @@ impl Call {
         self.check()?;
         Ok(Incoming {
             socket,
-            asked,
             flags,
             many: self.nr == libc::SYS_recvmmsg,
             slots,
@@ -832,8 +877,6 @@ struct Slot {
 
 struct Incoming {
     socket: Socket,
-    /// The servers that the process believes it asked.
-    asked: Asked,
     flags: i32,
     many: bool,
     slots: Vec<Slot>,
@@ -864,7 +907,12 @@ impl Incoming {
         let v6 = self.socket.v6;
         let server = names.and_then(|names| {
             let mut all = names.udp.iter();
-            self.asked[all.position(|at| got.from == Place::from(*at).raw(v6))?]
+            let at = all.position(|at| got.from == Place::from(*at).raw(v6))?;
+            // Another thread may have asked it while this one waited.
+            lock(&call.own.redirected)
+                .map
+                .get(&self.socket.cookie)?
+                .servers[at]
         });
         let from = server.map_or(got.from, |server| server.raw(v6));
         let (pid, name) = (call.pid, from.bytes());
@@ -934,5 +982,26 @@ mod tests {
         assert_eq!(recent.map.len(), REMEMBERED);
         assert!(!recent.map.contains_key(&0));
         assert!(recent.map.contains_key(&REMEMBERED));
+    }
+
+    #[test]
+    fn what_is_still_used_is_kept() {
+        let mut recent = Recent::default();
+        for key in 0..REMEMBERED {
+            recent.make_room(|_, _| unreachable!());
+            recent.insert(key, ());
+        }
+        for key in REMEMBERED..3 * REMEMBERED {
+            recent.make_room(|key, ()| *key == 0);
+            recent.insert(key, ());
+        }
+        assert_eq!(recent.map.len(), REMEMBERED);
+        assert!(recent.map.contains_key(&0));
+        assert!(!recent.map.contains_key(&1));
+        // There is a limit even if all are used.
+        recent.make_room(|_, ()| true);
+        recent.insert(3 * REMEMBERED, ());
+        assert_eq!(recent.map.len(), REMEMBERED);
+        assert_eq!(recent.order.len(), REMEMBERED);
     }
 }

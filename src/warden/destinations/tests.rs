@@ -54,25 +54,43 @@ fn skipped() -> bool {
     why.is_some()
 }
 
+struct Log {
+    audit: AuditLogger,
+    path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Log {
+    fn new() -> Self {
+        let dir = crate::testutil::real_tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        Self {
+            audit: AuditLogger::to_file(&path).unwrap(),
+            path,
+            _dir: dir,
+        }
+    }
+}
+
 /// A scenario that runs. It ends with its owner.
 struct Started {
     child: tokio::process::Child,
     runtime: DestinationsRuntime,
-    audit: AuditLogger,
-    log: std::path::PathBuf,
-    _dir: tempfile::TempDir,
 }
 
-fn begin(scenario: &str, policy: &Policy, upstream: Option<SocketAddr>, ports: &[u16]) -> Started {
-    let dir = crate::testutil::real_tempdir().unwrap();
-    let log = dir.path().join("audit.jsonl");
-    let audit = AuditLogger::to_file(&log).unwrap();
+fn begin(
+    scenario: &str,
+    policy: &Policy,
+    upstream: Option<SocketAddr>,
+    ports: &[u16],
+    log: &Log,
+) -> Started {
     let route = Route::new(policy, upstream);
     let mut bits = crate::warden::linux_spawn::prepare_linux_child_sandbox(policy).unwrap();
     let ctx = EgressLaunchCtx {
         launch_id: uuid::Uuid::now_v7(),
         upstream: None,
-        audit: audit.clone(),
+        audit: log.audit.clone(),
         policy_ctx: None,
     };
     let start = starter(policy, &route, ctx);
@@ -106,9 +124,6 @@ fn begin(scenario: &str, policy: &Policy, upstream: Option<SocketAddr>, ports: &
     Started {
         child,
         runtime: pull.finish().unwrap(),
-        audit,
-        log,
-        _dir: dir,
     }
 }
 
@@ -120,13 +135,8 @@ async fn run(
     upstream: Option<SocketAddr>,
     ports: &[u16],
 ) -> Outcome {
-    let Started {
-        child,
-        mut runtime,
-        audit,
-        log,
-        _dir,
-    } = begin(scenario, policy, upstream, ports);
+    let log = Log::new();
+    let Started { child, mut runtime } = begin(scenario, policy, upstream, ports, &log);
     let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await;
     let output = output.expect("the process hangs").unwrap();
     let said = [&output.stdout[..], &output.stderr[..]].concat();
@@ -134,7 +144,7 @@ async fn run(
     assert!(
         output.status.success(),
         "{said}\n{}",
-        std::fs::read_to_string(&log).unwrap()
+        std::fs::read_to_string(&log.path).unwrap()
     );
     assert!(said.contains("1 passed"), "{said}");
 
@@ -146,8 +156,8 @@ async fn run(
     runtime.stop().await;
     let session = runtime.session();
     drop(runtime);
-    let _ = audit.shutdown().await;
-    let audit = std::fs::read_to_string(&log).unwrap();
+    let _ = log.audit.shutdown().await;
+    let audit = std::fs::read_to_string(&log.path).unwrap();
     Outcome { audit, session }
 }
 
@@ -168,6 +178,7 @@ fn scenario() {
         "pairs" => pairs(),
         "streams" => streams(&ports),
         "denied name" => denied_name(&ports),
+        "many sockets" => many_sockets(&ports),
         "held" => held(&ports),
         other => panic!("no scenario {other}"),
     }
@@ -382,6 +393,43 @@ fn denied_name(_: &[u16]) {
         let (_, from) = socket.recv_from(&mut answer).unwrap();
         assert_eq!(from, servers[usize::from(answer[1])]);
     }
+
+    // A server that is asked while another thread waits already.
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let question = query("allowed.test");
+    socket.send_to(&question, servers[0]).unwrap();
+    let (_, from) = socket.recv_from(&mut [0; 512]).unwrap();
+    assert_eq!(from, servers[0]);
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| socket.recv_from(&mut [0; 512]).unwrap().1);
+        std::thread::sleep(Duration::from_millis(200));
+        socket.send_to(&question, servers[1]).unwrap();
+        assert_eq!(waits.join().unwrap(), servers[1]);
+    });
+}
+
+/// A socket that stays open while many others ask. The thread that connected
+/// it does not stay.
+fn many_sockets(_: &[u16]) {
+    let server = SocketAddr::from(([192, 0, 2, 53], dns::PORT));
+    let connected = move || {
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.connect(server).unwrap();
+        socket
+    };
+    let socket = std::thread::spawn(connected).join().unwrap();
+    for _ in 0..1100 {
+        connected();
+    }
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    socket.send(&query("allowed.test")).unwrap();
+    let (_, from) = socket.recv_from(&mut [0; 512]).unwrap();
+    assert_eq!(from, server);
 }
 
 /// The audit log takes nothing, and then it is over.
@@ -700,6 +748,16 @@ async fn a_denied_name_is_not_answered_beside_every_other() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_socket_in_use_is_not_forgotten() {
+    if skipped() {
+        return;
+    }
+    let host = EgressDest::Host("allowed.test".to_string());
+    let policy = policy(vec![rule(true, host, Some(443), EgressProto::Tcp)]);
+    run("many sockets", &policy, Some(upstream()), &[1]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_log_that_takes_nothing_does_not_hold_up_the_end() {
     if skipped() {
         return;
@@ -707,9 +765,9 @@ async fn a_log_that_takes_nothing_does_not_hold_up_the_end() {
     let echo = UdpSocket::bind("127.0.0.1:0").unwrap();
     let ports = [echo.local_addr().unwrap().port()];
     let policy = policy(vec![local(ports[0], EgressProto::Udp)]);
-    let mut started = begin("held", &policy, None, &ports);
-    // The process needs longer than this to get to its call.
-    let hold = started.audit.hold();
+    let log = Log::new();
+    let hold = log.audit.hold();
+    let mut started = begin("held", &policy, None, &ports, &log);
     let waits = async {
         while started.runtime.session().stats.udp_flows == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;

@@ -5,7 +5,7 @@
 //! every entry found in it does, and the folder itself may only be listed.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use landlock::{
     ABI, Access as _, AccessFs, BitFlags, PathBeneath, Ruleset, RulesetAttr, RulesetCreated,
@@ -49,58 +49,87 @@ pub(super) fn add_file_rules(
 }
 
 /// The deny of `policy` that covers `path`, as it is written.
-pub(super) fn denial_of(
-    policy: &Policy,
-    path: &std::path::Path,
-) -> Result<Option<String>, WardenError> {
+pub(super) fn denial_of(policy: &Policy, path: &Path) -> Result<Option<String>, WardenError> {
     let denies = worker_files::denies(policy)
         .map_err(|e| WardenError::sandbox_setup(SandboxStage::Policy, e))?;
-    let places = places_on_the_way(path);
+    if denies.is_empty() {
+        return Ok(None);
+    }
+    let places = names_of(path)?;
     let covering = denies
         .into_iter()
         .find(|deny| places.iter().any(|place| deny.covers_path(place)));
     Ok(covering.map(|deny| deny.spelling))
 }
 
-/// `path`, every link that it leads through, a folder's too, and where it
-/// ends. A denied link denies what it leads to.
-fn places_on_the_way(path: &std::path::Path) -> Vec<std::path::PathBuf> {
-    use std::path::{Component, PathBuf};
+/// Every name of the file at `path` that the links on the way give it, and
+/// these links. A denied link denies what it leads to.
+fn names_of(path: &Path) -> Result<Vec<PathBuf>, WardenError> {
+    let mut way = Way {
+        passed: Vec::new(),
+        links: 0,
+    };
+    let Some(mut names) = way.follow(Vec::new(), path) else {
+        return Err(WardenError::sandbox_setup(
+            SandboxStage::Prepare,
+            format!(
+                "'{}' leads through too many links to compare it with the denied paths",
+                path.display()
+            ),
+        ));
+    };
+    names.append(&mut way.passed);
+    Ok(names)
+}
+
+struct Way {
+    /// The links it led through, by all their names.
+    passed: Vec<PathBuf>,
+    links: usize,
+}
+
+impl Way {
     /// As many as the kernel follows.
     const LINKS: usize = 40;
-    let mut places = Vec::new();
-    let (mut at, mut rest, mut links) = (PathBuf::new(), path.to_path_buf(), 0);
-    loop {
-        // What is left, as it is written from here.
-        if !rest.components().any(|part| part == Component::ParentDir) {
-            places.push(at.join(&rest));
-        }
-        let mut parts = rest.components();
-        let Some(part) = parts.next() else { break };
-        let after = parts.as_path().to_path_buf();
-        match part {
-            Component::Normal(name) => {
-                let place = at.join(name);
-                if let Ok(target) = std::fs::read_link(&place) {
-                    places.push(place);
-                    links += 1;
-                    if links > LINKS {
-                        break;
+    /// Each link can double the names.
+    const NAMES: usize = 1024;
+
+    /// The names of what `path` is, seen from the folder with the names `at`.
+    /// `None` if there are too many.
+    fn follow(&mut self, mut at: Vec<PathBuf>, path: &Path) -> Option<Vec<PathBuf>> {
+        for part in path.components() {
+            match part {
+                Component::RootDir => at = vec![PathBuf::from("/")],
+                Component::ParentDir => {
+                    // The folder above a link is not above what it leads to.
+                    at.retain(|name| std::fs::read_link(name).is_err());
+                    for name in &mut at {
+                        name.pop();
                     }
-                    rest = target.join(after);
-                    continue;
                 }
-                at = place;
+                Component::Normal(entry) => {
+                    let folder = at.clone();
+                    for name in &mut at {
+                        name.push(entry);
+                    }
+                    let target = at.first().and_then(|name| std::fs::read_link(name).ok());
+                    // The kernel opens nothing behind more links than that.
+                    if let Some(target) = target.filter(|_| self.links < Self::LINKS) {
+                        self.links += 1;
+                        self.passed.extend(at.iter().cloned());
+                        at.extend(self.follow(folder, &target)?);
+                    }
+                }
+                Component::CurDir | Component::Prefix(_) => {}
             }
-            Component::ParentDir => {
-                at.pop();
+            at.sort();
+            at.dedup();
+            if at.len() > Self::NAMES {
+                return None;
             }
-            Component::RootDir => at = PathBuf::from("/"),
-            Component::CurDir | Component::Prefix(_) => {}
         }
-        rest = after;
+        Some(at)
     }
-    places
 }
 
 /// Whether [`add_file_rules`] could add its rules, without the cost of

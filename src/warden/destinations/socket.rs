@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
-use super::remote::{Control, errno};
+use super::remote::{self, Control, errno};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -25,10 +25,14 @@ pub(super) struct Socket {
     pub(super) whole: bool,
     /// Stays the same for all descriptors of the socket.
     pub(super) cookie: u64,
+    /// The thread that named it, and the descriptor it used.
+    pub(super) at: (u32, u64),
 }
 
 impl Socket {
-    pub(super) fn of(fd: OwnedFd) -> Result<Self, i32> {
+    /// Descriptor `at.1` of thread `at.0`.
+    pub(super) fn pin(at: (u32, u64)) -> Result<Self, i32> {
+        let fd = remote::pin(at.0, at.1)?;
         let raw = fd.as_raw_fd();
         let domain: i32 = option(raw, libc::SOL_SOCKET, libc::SO_DOMAIN)?;
         let protocol: i32 = option(raw, libc::SOL_SOCKET, libc::SO_PROTOCOL)?;
@@ -44,6 +48,7 @@ impl Socket {
             whole: option::<i32>(raw, libc::SOL_SOCKET, libc::SO_TYPE)? != libc::SOCK_STREAM,
             cookie: option(raw, libc::SOL_SOCKET, libc::SO_COOKIE)?,
             fd,
+            at,
         })
     }
 

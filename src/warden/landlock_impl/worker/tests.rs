@@ -184,6 +184,31 @@ fn a_denied_link_denies_what_it_leads_to() {
     for deny in ["var/*/other/**", "deep/*/file", "run/**"] {
         assert!(!denied(deny, "etc/far"), "{deny}");
     }
+    // `..` leaves the folder that a link leads to, not the one it is in.
+    std::fs::create_dir_all(path.join("deep/real/step/low")).unwrap();
+    symlink("step/low", path.join("deep/real/down")).unwrap();
+    std::fs::create_dir(path.join("deep/real/step/private")).unwrap();
+    std::fs::write(path.join("deep/real/step/private/file"), "").unwrap();
+    for (link, to, folder) in [
+        ("etc/back", "../var/folder/step/../private/file", "private"),
+        (
+            "etc/down",
+            "../var/folder/down/../private/file",
+            "step/private",
+        ),
+    ] {
+        symlink(to, path.join(link)).unwrap();
+        for deny in [
+            format!("var/*/{folder}/**"),
+            format!("deep/*/{folder}/**"),
+            "var/fold*".to_string(),
+        ] {
+            assert!(denied(&deny, link), "{deny}");
+        }
+    }
+    assert!(denied("var/*/down", "etc/down"));
+    assert!(!denied("var/*/private/**", "etc/down"));
+    assert!(!denied("var/private/**", "etc/back"));
     // The way leads past these, but not through them.
     for deny in ["other/**", "etc/second", "run/first"] {
         assert!(!denied(deny, "etc/first"), "{deny}");
@@ -193,4 +218,16 @@ fn a_denied_link_denies_what_it_leads_to() {
     assert!(!denied("etc/**", "run/real"));
     assert!(denied("other/**", "other/loop"));
     assert!(denied("etc/missing", "etc/missing"));
+    // Each of these doubles the names.
+    let (mut folder, mut many) = (path.join("other"), path.join("other"));
+    for _ in 0..12 {
+        symlink("in", folder.join("on")).unwrap();
+        folder.push("in");
+        std::fs::create_dir(&folder).unwrap();
+        many.push("on");
+    }
+    let policy = worker(&[], &[format!("{}/run/**", path.display())]);
+    let error = denial_of(&policy, &many).unwrap_err().to_string();
+    assert!(error.contains("too many links"), "{error}");
+    assert!(denial_of(&worker(&[], &[]), &many).unwrap().is_none());
 }

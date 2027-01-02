@@ -202,7 +202,8 @@ pub(super) fn pin(tid: u32, fd: u64) -> Result<OwnedFd, i32> {
     })
 }
 
-fn leader(tid: u32) -> Option<u32> {
+/// The first thread of the process that `tid` belongs to.
+pub(super) fn leader(tid: u32) -> Option<u32> {
     let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
     let line = status.lines().find_map(|l| l.strip_prefix("Tgid:"))?;
     line.trim().parse().ok()
