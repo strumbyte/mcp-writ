@@ -218,7 +218,7 @@ mcp-writ generate-policy --live-discovery --output policy.discovered.kdl -- pyth
 
 - `server` / `tool` がない場合は、利用する実際のツールを追加する。ポリシーにないツールは拒否される。
 - `defaults.filesystem` に許可パスがない場合は、起動用ファイルを補う。v4 の草案では `runtime { filesystem }` に補う（v4 は `defaults.filesystem` を拒否する）。
-- `// REVIEW: tool-paths:` の付いたツールには、使ってよいデータをツール内に足す（`filesystem { allow "/data/**" mode="read" }`）。v4 の草案ではこれだけでよい。v2・v3 の草案は `server-defaults { filesystem { allow none=#true } }` で全ツールを閉じているため、`defaults.filesystem` に足すだけではツールに届かない。macOS と Windows では両方に足す。自分で許可または追加したツールがパスを取らない場合は `filesystem { require-path #false }` が要る（スキーマから分かるものには草案が付ける）。
+- `// REVIEW: tool-paths:` の付いたツールには、使ってよいデータをツール内に足す（`filesystem { allow "/data/**" mode="read" }`）。v4 の草案ではこれだけでよいが、呼び出し元が指定しないファイルには、草案の例のとおり `allow` に `argument=#false` を付ける。付けないと、パスを渡さない呼び出しが拒否される。v2・v3 の草案は `server-defaults { filesystem { allow none=#true } }` で全ツールを閉じているため、`defaults.filesystem` に足すだけではツールに届かない。macOS と Windows では両方に足す。自分で許可または追加したツールがパスを取らない場合は `filesystem { require-path #false }` が要る（スキーマから分かるものには草案が付ける）。
 - `REVIEW` / `WARNING` の理由を確認する。未束縛のハンドラや証拠不足のツールには、`side_effect` が付かないことがある。
 - ライブ検出で得た `args_schema` と `tools-list-hash` は内容を確認して引き継ぐ。手動で架空のハッシュを記入しない。
 - `// REVIEW: schema-unsupported: inputSchema uses unsupported schema features` というコメントは、検出したスキーマが**コピーされなかった**ことを示す — そのツールの引数検証に頼る前に、レビュー済みの `args_schema` を自分で書く。
