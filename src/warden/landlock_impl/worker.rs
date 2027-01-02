@@ -62,29 +62,44 @@ pub(super) fn denial_of(
     Ok(covering.map(|deny| deny.spelling))
 }
 
-/// `path`, every link that it leads through, and where it ends. A denied link
-/// denies what it leads to.
+/// `path`, every link that it leads through, a folder's too, and where it
+/// ends. A denied link denies what it leads to.
 fn places_on_the_way(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
     /// As many as the kernel follows.
     const LINKS: usize = 40;
-    let mut places = vec![path.to_path_buf()];
-    let mut next = path.to_path_buf();
-    for _ in 0..=LINKS {
-        let (Some(folder), Some(name)) = (next.parent(), next.file_name()) else {
-            break;
-        };
-        let Ok(folder) = folder.canonicalize() else {
-            break;
-        };
-        let place = folder.join(name);
-        let target = std::fs::read_link(&place);
-        places.push(place);
-        match target {
-            Ok(target) => next = folder.join(target),
-            Err(_) => break,
+    let mut places = Vec::new();
+    let (mut at, mut rest, mut links) = (PathBuf::new(), path.to_path_buf(), 0);
+    loop {
+        // What is left, as it is written from here.
+        if !rest.components().any(|part| part == Component::ParentDir) {
+            places.push(at.join(&rest));
         }
+        let mut parts = rest.components();
+        let Some(part) = parts.next() else { break };
+        let after = parts.as_path().to_path_buf();
+        match part {
+            Component::Normal(name) => {
+                let place = at.join(name);
+                if let Ok(target) = std::fs::read_link(&place) {
+                    places.push(place);
+                    links += 1;
+                    if links > LINKS {
+                        break;
+                    }
+                    rest = target.join(after);
+                    continue;
+                }
+                at = place;
+            }
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::RootDir => at = PathBuf::from("/"),
+            Component::CurDir | Component::Prefix(_) => {}
+        }
+        rest = after;
     }
-    places.extend(path.canonicalize());
     places
 }
 

@@ -155,6 +155,12 @@ fn a_denied_link_denies_what_it_leads_to() {
     symlink("../run/second", path.join("etc/first")).unwrap();
     symlink(path.join("run/real"), path.join("run/second")).unwrap();
     symlink("loop", path.join("other/loop")).unwrap();
+    // A folder on the way may be a link as well, as `/var/run` is.
+    std::fs::create_dir_all(path.join("deep/real/private")).unwrap();
+    std::fs::write(path.join("deep/real/private/file"), "").unwrap();
+    std::fs::create_dir(path.join("var")).unwrap();
+    symlink("../deep/real", path.join("var/folder")).unwrap();
+    symlink("../var/folder/private/file", path.join("etc/far")).unwrap();
     let denied = |deny: &str, file: &str| {
         let deny = format!("{}/{deny}", path.display());
         let policy = worker(&[], std::slice::from_ref(&deny));
@@ -164,6 +170,19 @@ fn a_denied_link_denies_what_it_leads_to() {
     };
     for deny in ["etc/first", "etc/**", "run/second", "run/real", "run/**"] {
         assert!(denied(deny, "etc/first"), "{deny}");
+    }
+    for deny in [
+        "etc/f*",
+        "var/**",
+        "var/fold*",
+        "var/*/private/**",
+        "deep/*/private/**",
+        "deep/real/private/file",
+    ] {
+        assert!(denied(deny, "etc/far"), "{deny}");
+    }
+    for deny in ["var/*/other/**", "deep/*/file", "run/**"] {
+        assert!(!denied(deny, "etc/far"), "{deny}");
     }
     // The way leads past these, but not through them.
     for deny in ["other/**", "etc/second", "run/first"] {
